@@ -1,0 +1,368 @@
+name: Build VeloTone Android APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install dependencies
+        # npm ci installs exactly what package-lock.json pins (the repo
+        # ships one, generated from the pinned package.json), so the
+        # build is reproducible; fall back to npm install if it is absent.
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Add the Android platform (first run only)
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+
+      - name: Sync the web app into Android
+        run: npx cap sync android
+
+      - name: Install the native SAF folder scanner plugin
+        # "Add folder" scans the folder the user picks with Android's
+        # DocumentsContract API — the only way to list a SAF tree (the
+        # Filesystem plugin's java.io.File listing cannot see one, and
+        # scoped storage blocks raw-path listing). That needs one small
+        # native plugin in the app itself: this step writes its Java
+        # source into the generated Android project and registers it in
+        # MainActivity. It runs on every build and is idempotent.
+        run: |
+          python3 - <<'PYEOF'
+          import os, re, sys
+          pkg_dir = "android/app/src/main/java/com/velotone/offlineapp"
+          os.makedirs(pkg_dir, exist_ok=True)
+          java_source = r'''package com.velotone.offlineapp;
+
+          import android.content.ContentResolver;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.DocumentsContract;
+          import android.util.Base64;
+          import com.getcapacitor.JSArray;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.util.ArrayDeque;
+          import java.util.ArrayList;
+          import java.util.Deque;
+          import java.util.List;
+          import java.util.Locale;
+
+          /**
+           * VeloTone's own folder scanner for the "Add folder" feature.
+           * The FilePicker plugin's pickDirectory() returns a Storage
+           * Access Framework tree URI, and the only way to list what is
+           * inside such a tree is Android's DocumentsContract API.
+           * scanTree walks the tree recursively (subfolders included)
+           * and returns every audio file with its document URI;
+           * readFile streams one document's bytes back as base64
+           * through the ContentResolver, using the access grant the
+           * user gave when they picked the folder. Playback itself is
+           * reference-based (the web layer streams the document URI
+           * through Capacitor's file server), so readFile is only a
+           * legacy helper; exists() and persistPermission() support
+           * the reference flow — checking a stored song is still
+           * there, and keeping a hand-picked file's grant alive
+           * across reopens.
+           */
+          @CapacitorPlugin(name = "SafFolder")
+          public class SafFolderPlugin extends Plugin {
+
+              private static final int MAX_DEPTH = 8;
+              private static final int MAX_FILES = 1000;
+              private static final String[] AUDIO_EXTENSIONS = {
+                  ".mp3", ".m4a", ".wav", ".ogg", ".oga", ".flac", ".aac"
+              };
+              private static final String[] PROJECTION = new String[] {
+                  DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                  DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                  DocumentsContract.Document.COLUMN_MIME_TYPE,
+                  DocumentsContract.Document.COLUMN_SIZE,
+                  DocumentsContract.Document.COLUMN_LAST_MODIFIED
+              };
+
+              @PluginMethod
+              public void scanTree(PluginCall call) {
+                  String uriString = call.getString("uri");
+                  if (uriString == null || uriString.length() == 0) {
+                      call.reject("Missing tree uri");
+                      return;
+                  }
+                  Uri treeUri = Uri.parse(uriString);
+                  ContentResolver resolver = getContext().getContentResolver();
+                  try {
+                      resolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                  } catch (Exception ignored) {
+                      // The picker's temporary grant still covers this session.
+                  }
+                  try {
+                      String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                      List<JSObject> found = new ArrayList<>();
+                      Deque<String> pendingDirs = new ArrayDeque<>();
+                      Deque<Integer> pendingDepths = new ArrayDeque<>();
+                      pendingDirs.push(treeDocId);
+                      pendingDepths.push(0);
+                      while (!pendingDirs.isEmpty() && found.size() < MAX_FILES) {
+                          String dirId = pendingDirs.pop();
+                          int depth = pendingDepths.pop();
+                          Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirId);
+                          Cursor cursor = null;
+                          try {
+                              cursor = resolver.query(childrenUri, PROJECTION, null, null, null);
+                              if (cursor == null) {
+                                  continue;
+                              }
+                              while (cursor.moveToNext() && found.size() < MAX_FILES) {
+                                  String docId = cursor.getString(0);
+                                  String name = cursor.getString(1);
+                                  String mime = cursor.getString(2);
+                                  long size = cursor.isNull(3) ? 0 : cursor.getLong(3);
+                                  long lastModified = cursor.isNull(4) ? 0 : cursor.getLong(4);
+                                  if (docId == null || name == null) {
+                                      continue;
+                                  }
+                                  if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                                      if (depth < MAX_DEPTH) {
+                                          pendingDirs.push(docId);
+                                          pendingDepths.push(depth + 1);
+                                      }
+                                  } else if (isAudio(name, mime)) {
+                                      JSObject entry = new JSObject();
+                                      entry.put("name", name);
+                                      entry.put("size", size);
+                                      entry.put("mimeType", mime == null ? "" : mime);
+                                      entry.put("lastModified", lastModified);
+                                      entry.put("uri", DocumentsContract.buildDocumentUriUsingTree(treeUri, docId).toString());
+                                      found.add(entry);
+                                  }
+                              }
+                          } finally {
+                              if (cursor != null) {
+                                  cursor.close();
+                              }
+                          }
+                      }
+                      JSArray files = new JSArray();
+                      for (JSObject entry : found) {
+                          files.put(entry);
+                      }
+                      JSObject result = new JSObject();
+                      result.put("files", files);
+                      call.resolve(result);
+                  } catch (Exception ex) {
+                      call.reject("Could not scan the picked folder: " + ex.getMessage());
+                  }
+              }
+
+              @PluginMethod
+              public void readFile(PluginCall call) {
+                  String uriString = call.getString("uri");
+                  if (uriString == null || uriString.length() == 0) {
+                      call.reject("Missing document uri");
+                      return;
+                  }
+                  Uri uri = Uri.parse(uriString);
+                  try {
+                      InputStream in = getContext().getContentResolver().openInputStream(uri);
+                      if (in == null) {
+                          call.reject("Could not open the file");
+                          return;
+                      }
+                      ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                      byte[] chunk = new byte[64 * 1024];
+                      int read;
+                      while ((read = in.read(chunk)) != -1) {
+                          buffer.write(chunk, 0, read);
+                      }
+                      in.close();
+                      JSObject result = new JSObject();
+                      result.put("data", Base64.encodeToString(buffer.toByteArray(), Base64.NO_WRAP));
+                      call.resolve(result);
+                  } catch (Exception ex) {
+                      call.reject("Could not read the file: " + ex.getMessage());
+                  }
+              }
+
+              @PluginMethod
+              public void exists(PluginCall call) {
+                  String uriString = call.getString("uri");
+                  if (uriString == null || uriString.length() == 0) {
+                      call.reject("Missing document uri");
+                      return;
+                  }
+                  boolean ok = false;
+                  ParcelFileDescriptor pfd = null;
+                  try {
+                      pfd = getContext().getContentResolver().openFileDescriptor(Uri.parse(uriString), "r");
+                      ok = pfd != null;
+                  } catch (Exception ignored) {
+                      ok = false;
+                  } finally {
+                      if (pfd != null) {
+                          try {
+                              pfd.close();
+                          } catch (Exception ignored) {
+                          }
+                      }
+                  }
+                  JSObject result = new JSObject();
+                  result.put("exists", ok);
+                  call.resolve(result);
+              }
+
+              @PluginMethod
+              public void persistPermission(PluginCall call) {
+                  String uriString = call.getString("uri");
+                  if (uriString == null || uriString.length() == 0) {
+                      call.reject("Missing document uri");
+                      return;
+                  }
+                  try {
+                      getContext().getContentResolver().takePersistableUriPermission(
+                          Uri.parse(uriString), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                  } catch (Exception ignored) {
+                      // Not persistable (or already persisted): the
+                      // picker's session grant still applies.
+                  }
+                  call.resolve(new JSObject());
+              }
+
+              private boolean isAudio(String name, String mime) {
+                  if (mime != null && mime.startsWith("audio/")) {
+                      return true;
+                  }
+                  String lower = name.toLowerCase(Locale.ROOT);
+                  for (String ext : AUDIO_EXTENSIONS) {
+                      if (lower.endsWith(ext)) {
+                          return true;
+                      }
+                  }
+                  return false;
+              }
+          }
+          '''
+          with open(os.path.join(pkg_dir, "SafFolderPlugin.java"), "w", encoding="utf-8") as f:
+              f.write(java_source)
+          print("SafFolderPlugin.java written")
+          main_path = os.path.join(pkg_dir, "MainActivity.java")
+          with open(main_path, "r", encoding="utf-8") as f:
+              main_src = f.read()
+          if "SafFolderPlugin" in main_src:
+              print("SafFolderPlugin already registered in MainActivity.java")
+          else:
+              replacement = chr(10).join([
+                  "public class MainActivity extends BridgeActivity {",
+                  "    @Override",
+                  "    public void onCreate(android.os.Bundle savedInstanceState) {",
+                  "        registerPlugin(SafFolderPlugin.class);",
+                  "        super.onCreate(savedInstanceState);",
+                  "    }",
+                  "}",
+              ])
+              new_src, count = re.subn(r"public class MainActivity extends BridgeActivity \{\s*\}", replacement, main_src)
+              if count == 0:
+                  print("ERROR: could not patch MainActivity.java to register SafFolderPlugin")
+                  sys.exit(1)
+              with open(main_path, "w", encoding="utf-8") as f:
+                  f.write(new_src)
+              print("SafFolderPlugin registered in MainActivity.java")
+          PYEOF
+
+      - name: Inject the AdMob App ID, media permissions and background-playback permissions into AndroidManifest.xml
+        run: |
+          python3 - <<'PYEOF'
+          import sys
+          path = "android/app/src/main/AndroidManifest.xml"
+          app_id = "ca-app-pub-3102970352881688~7928784722"
+          with open(path, "r", encoding="utf-8") as f:
+              xml = f.read()
+          # Permissions inserted before <application>:
+          # - Media permissions for the "Add songs from phone" feature:
+          #   READ_MEDIA_AUDIO on Android 13+ (API 33+), READ_EXTERNAL_STORAGE
+          #   on older Android (capped at API 32).
+          # - Background playback: FOREGROUND_SERVICE and
+          #   FOREGROUND_SERVICE_MEDIA_PLAYBACK let the media
+          #   notification's foreground service (posted by the
+          #   capacitor-music-controls-plugin) keep music playing while
+          #   the app is minimized or the screen is off; WAKE_LOCK lets
+          #   it hold a partial wake lock while it plays.
+          # - POST_NOTIFICATIONS (Android 13+): without it the system
+          #   blocks the playback notification from appearing in the
+          #   notification shade and on the lock screen at all.
+          permissions = (
+              '    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />\n'
+              '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n'
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n'
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />\n'
+              '    <uses-permission android:name="android.permission.WAKE_LOCK" />\n'
+              '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n'
+          )
+          if "android.permission.READ_MEDIA_AUDIO" not in xml:
+              if "<application" not in xml:
+                  print("ERROR: <application> not found in AndroidManifest.xml")
+                  sys.exit(1)
+              xml = xml.replace("<application", permissions + "    <application", 1)
+              print("Media + foreground-service permissions injected into AndroidManifest.xml")
+          else:
+              print("Media + foreground-service permissions already present in AndroidManifest.xml")
+          if "</application>" not in xml:
+              print("ERROR: </application> not found in AndroidManifest.xml")
+              sys.exit(1)
+          # The media notification (song title, artist, play/pause,
+          # previous/next) is posted by the capacitor-music-controls
+          # plugin's own foreground service, which the plugin declares
+          # in its own manifest — no service is declared here.
+          if "com.google.android.gms.ads.APPLICATION_ID" in xml:
+              print("AdMob App ID already present in AndroidManifest.xml")
+          else:
+              meta = '        <meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="' + app_id + '"/>\n'
+              xml = xml.replace("</application>", meta + "    </application>", 1)
+              print("AdMob App ID injected into AndroidManifest.xml")
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(xml)
+          PYEOF
+
+      - name: Build the debug APK with Gradle
+        working-directory: android
+        run: ./gradlew assembleDebug
+
+      - name: Upload the APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VeloTone-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
