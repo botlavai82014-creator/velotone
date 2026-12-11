@@ -744,6 +744,354 @@ jobs:
               print("RingtonePlugin registered in MainActivity.java")
           PYEOF
 
+      - name: Install the native artwork plugin
+        # The cover art the user sees on a song file in his file
+        # manager is embedded in the file's tags. ArtworkPlugin
+        # reads it with MediaMetadataRetriever from the song's
+        # ORIGINAL reference (the SAF content:// URI from a folder
+        # pick, or the file path from a manual pick -- the same
+        # access the app already holds for playback, so NO extra
+        # permission), downscales it to a <=512px thumbnail in the
+        # app's cache folder, and returns the thumbnail path. Song
+        # bytes are never copied; only the small derived thumbnail
+        # is cached, keyed by the file reference, so repeat plays
+        # show artwork instantly. The web layer (artwork.ts) asks
+        # asynchronously after playback starts -- the notification
+        # never waits for extraction -- and swaps the cover into
+        # the live notification and Now Playing when it lands.
+        # Songs without embedded art resolve an empty path and
+        # keep the clean generated disc. This step writes the
+        # plugin's Java source into the generated Android project
+        # and registers it in MainActivity; it runs on every build,
+        # after the Ringtone step (whose registration it appends
+        # to), and is idempotent.
+        run: |
+          python3 - <<'PYEOF'
+          import os, re, sys
+          pkg_dir = "android/app/src/main/java/com/velotone/offlineapp"
+          os.makedirs(pkg_dir, exist_ok=True)
+          java_source = r'''package com.velotone.offlineapp;
+
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.media.MediaMetadataRetriever;
+          import android.net.Uri;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.security.MessageDigest;
+
+          /**
+           * VeloTone's embedded-artwork extractor. getArtwork receives
+           * a library song's stored reference (a SAF document URI or
+           * a file path -- the same access playback already uses, so
+           * no extra permission) and resolves the path of a cached
+           * <=512px JPEG thumbnail of the file's embedded cover, or
+           * an empty path when the file has none. The song itself is
+           * never copied; only the derived thumbnail is cached in
+           * the app's cache folder, keyed by a hash of the reference,
+           * so repeat plays are instant. Extraction runs on a
+           * background thread and every failure resolves empty --
+           * artwork must never delay or break playback.
+           */
+          @CapacitorPlugin(name = "Artwork")
+          public class ArtworkPlugin extends Plugin {
+
+              @PluginMethod
+              public void getArtwork(final PluginCall call) {
+                  final String ref = call.getString("ref");
+                  if (ref == null || ref.length() == 0) {
+                      resolvePath(call, "");
+                      return;
+                  }
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          resolvePath(call, extract(ref));
+                      }
+                  }).start();
+              }
+
+              private void resolvePath(PluginCall call, String path) {
+                  JSObject out = new JSObject();
+                  out.put("path", path == null ? "" : path);
+                  call.resolve(out);
+              }
+
+              private String extract(String ref) {
+                  try {
+                      File dir = new File(getContext().getCacheDir(), "artwork");
+                      if (!dir.exists()) {
+                          dir.mkdirs();
+                      }
+                      File thumb = new File(dir, sha1(ref) + ".jpg");
+                      if (thumb.exists() && thumb.length() > 0) {
+                          return thumb.getAbsolutePath();
+                      }
+                      byte[] picture = embeddedPicture(ref);
+                      if (picture == null || picture.length == 0) {
+                          return "";
+                      }
+                      Bitmap bitmap = decodeDownscaled(picture, 512);
+                      if (bitmap == null) {
+                          return "";
+                      }
+                      File tmp = new File(dir, thumb.getName() + ".tmp");
+                      FileOutputStream out = new FileOutputStream(tmp);
+                      bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out);
+                      out.flush();
+                      out.close();
+                      bitmap.recycle();
+                      if (!tmp.renameTo(thumb)) {
+                          tmp.delete();
+                          return "";
+                      }
+                      return thumb.getAbsolutePath();
+                  } catch (Exception ex) {
+                      return "";
+                  }
+              }
+
+              private byte[] embeddedPicture(String ref) {
+                  MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+                  try {
+                      if (ref.startsWith("content://")) {
+                          retriever.setDataSource(getContext(), Uri.parse(ref));
+                      } else if (ref.startsWith("file://")) {
+                          retriever.setDataSource(Uri.parse(ref).getPath());
+                      } else {
+                          retriever.setDataSource(ref);
+                      }
+                      return retriever.getEmbeddedPicture();
+                  } catch (Exception ex) {
+                      return null;
+                  } finally {
+                      try {
+                          retriever.release();
+                      } catch (Exception ignored) {
+                      }
+                  }
+              }
+
+              private Bitmap decodeDownscaled(byte[] picture, int maxSize) {
+                  BitmapFactory.Options bounds = new BitmapFactory.Options();
+                  bounds.inJustDecodeBounds = true;
+                  BitmapFactory.decodeByteArray(picture, 0, picture.length, bounds);
+                  if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                      return null;
+                  }
+                  int sample = 1;
+                  while (bounds.outWidth / (sample * 2) >= maxSize
+                          || bounds.outHeight / (sample * 2) >= maxSize) {
+                      sample *= 2;
+                  }
+                  BitmapFactory.Options options = new BitmapFactory.Options();
+                  options.inSampleSize = sample;
+                  Bitmap bitmap = BitmapFactory.decodeByteArray(
+                          picture, 0, picture.length, options);
+                  if (bitmap == null) {
+                      return null;
+                  }
+                  int width = bitmap.getWidth();
+                  int height = bitmap.getHeight();
+                  int largest = Math.max(width, height);
+                  if (largest > maxSize) {
+                      float scale = (float) maxSize / (float) largest;
+                      Bitmap scaled = Bitmap.createScaledBitmap(
+                              bitmap,
+                              Math.max(1, Math.round(width * scale)),
+                              Math.max(1, Math.round(height * scale)),
+                              true);
+                      if (scaled != bitmap) {
+                          bitmap.recycle();
+                      }
+                      return scaled;
+                  }
+                  return bitmap;
+              }
+
+              private String sha1(String value) throws Exception {
+                  MessageDigest digest = MessageDigest.getInstance("SHA-1");
+                  byte[] hash = digest.digest(value.getBytes("UTF-8"));
+                  StringBuilder hex = new StringBuilder();
+                  for (byte b : hash) {
+                      hex.append(String.format("%02x", b));
+                  }
+                  return hex.toString();
+              }
+          }
+          '''
+          with open(os.path.join(pkg_dir, "ArtworkPlugin.java"), "w", encoding="utf-8") as f:
+              f.write(java_source)
+          print("ArtworkPlugin.java written")
+          main_path = os.path.join(pkg_dir, "MainActivity.java")
+          with open(main_path, "r", encoding="utf-8") as f:
+              main_src = f.read()
+          if "ArtworkPlugin" in main_src:
+              print("ArtworkPlugin already registered in MainActivity.java")
+          elif "registerPlugin(RingtonePlugin.class);" in main_src:
+              new_src = main_src.replace(
+                  "registerPlugin(RingtonePlugin.class);",
+                  "registerPlugin(RingtonePlugin.class);\n        registerPlugin(ArtworkPlugin.class);",
+                  1)
+              with open(main_path, "w", encoding="utf-8") as f:
+                  f.write(new_src)
+              print("ArtworkPlugin registered in MainActivity.java")
+          else:
+              print("ERROR: could not patch MainActivity.java to register ArtworkPlugin")
+              sys.exit(1)
+          PYEOF
+
+      - name: Install the native keep-screen-on plugin
+        # While the lyrics screen or the full-screen music
+        # animation is open, the display must not turn off (user
+        # request 2026-12-12) -- it stays on continuously, like a
+        # video playing. KeepScreenOnPlugin sets/clears the
+        # activity window FLAG_KEEP_SCREEN_ON flag, which needs NO
+        # permission, and its setImmersive hides the status and
+        # navigation bars for the animation (transient bars on
+        # swipe, the standard immersive behaviour). The web layer
+        # (screen-awake.ts) reference-counts holders, so the flag
+        # clears only when the last of lyrics/animation closes and
+        # normal playback keeps normal screen-off behaviour. This
+        # step writes the plugin Java source into the generated
+        # Android project and registers it in MainActivity; it
+        # runs on every build, after the artwork step (whose
+        # registration it appends to), and is idempotent.
+        run: |
+          python3 - <<'PYEOF'
+          import os, sys
+          pkg_dir = "android/app/src/main/java/com/velotone/offlineapp"
+          os.makedirs(pkg_dir, exist_ok=True)
+          java_source = r'''package com.velotone.offlineapp;
+
+          import android.app.Activity;
+          import android.os.Build;
+          import android.view.View;
+          import android.view.Window;
+          import android.view.WindowInsets;
+          import android.view.WindowInsetsController;
+          import android.view.WindowManager;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          /**
+           * The keep-screen-on bridge. set({on}) adds or clears
+           * FLAG_KEEP_SCREEN_ON on the activity window, so the
+           * display stays on while the lyrics screen or the
+           * full-screen music animation is open and returns to
+           * the normal screen-off behaviour when they close.
+           * setImmersive({on}) hides or restores the status and
+           * navigation bars for the animation. Both are plain
+           * window operations: no permission is needed for
+           * either, and failures are swallowed -- keeping the
+           * screen on must never break playback.
+           */
+          @CapacitorPlugin(name = "KeepScreenOn")
+          public class KeepScreenOnPlugin extends Plugin {
+
+              @PluginMethod
+              public void set(PluginCall call) {
+                  final boolean on = Boolean.TRUE.equals(call.getBoolean("on", false));
+                  runOnUi(new Runnable() {
+                      @Override
+                      public void run() {
+                          Window window = window();
+                          if (window == null) {
+                              return;
+                          }
+                          if (on) {
+                              window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                          } else {
+                              window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                          }
+                      }
+                  });
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void setImmersive(PluginCall call) {
+                  final boolean on = Boolean.TRUE.equals(call.getBoolean("on", false));
+                  runOnUi(new Runnable() {
+                      @Override
+                      public void run() {
+                          Window window = window();
+                          if (window == null) {
+                              return;
+                          }
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                              WindowInsetsController controller =
+                                      window.getInsetsController();
+                              if (controller == null) {
+                                  return;
+                              }
+                              if (on) {
+                                  controller.setSystemBarsBehavior(
+                                          WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                                  controller.hide(WindowInsets.Type.systemBars());
+                              } else {
+                                  controller.show(WindowInsets.Type.systemBars());
+                              }
+                          } else {
+                              View decor = window.getDecorView();
+                              if (on) {
+                                  decor.setSystemUiVisibility(
+                                          View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                                                  | View.SYSTEM_UI_FLAG_FULLSCREEN
+                                                  | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                                  | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                                                  | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                                                  | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+                              } else {
+                                  decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+                              }
+                          }
+                      }
+                  });
+                  call.resolve();
+              }
+
+              private Window window() {
+                  Activity activity = getActivity();
+                  return activity == null ? null : activity.getWindow();
+              }
+
+              private void runOnUi(Runnable runnable) {
+                  Activity activity = getActivity();
+                  if (activity != null) {
+                      activity.runOnUiThread(runnable);
+                  }
+              }
+          }
+          '''
+          with open(os.path.join(pkg_dir, "KeepScreenOnPlugin.java"), "w", encoding="utf-8") as f:
+              f.write(java_source)
+          print("KeepScreenOnPlugin.java written")
+          main_path = os.path.join(pkg_dir, "MainActivity.java")
+          with open(main_path, "r", encoding="utf-8") as f:
+              main_src = f.read()
+          if "KeepScreenOnPlugin" in main_src:
+              print("KeepScreenOnPlugin already registered in MainActivity.java")
+          elif "registerPlugin(ArtworkPlugin.class);" in main_src:
+              new_src = main_src.replace(
+                  "registerPlugin(ArtworkPlugin.class);",
+                  "registerPlugin(ArtworkPlugin.class);\n        registerPlugin(KeepScreenOnPlugin.class);",
+                  1)
+              with open(main_path, "w", encoding="utf-8") as f:
+                  f.write(new_src)
+              print("KeepScreenOnPlugin registered in MainActivity.java")
+          else:
+              print("ERROR: could not patch MainActivity.java to register KeepScreenOnPlugin")
+              sys.exit(1)
+          PYEOF
+
       - name: Patch the music-controls plugin — notification progress, seek bar and lifecycle
         # The pinned capacitor-music-controls-plugin 6.1.0 can never
         # show progress in the media notification: its
@@ -780,17 +1128,40 @@ jobs:
         #     it stays in the shade with dead buttons. The patch
         #     keeps the notification attached to the foreground
         #     service for its whole life (the system removes it with
-        #     the service/process), and the killer service's
-        #     onTaskRemoved now also leaves foreground and stops
-        #     itself, so swiping the app from Recents always takes
-        #     the notification with it.
+        #     the service/process). The killer service's
+        #     onTaskRemoved is patched to do NOTHING (2026-12-12):
+        #     swiping VeloTone from Recents must not stop playback
+        #     or kill the notification -- other players keep
+        #     playing and the user asked for the same; stopping
+        #     happens from the notification controls or in-app.
+        #     The manifest step also overrides the plugin's
+        #     stopWithTask="true" to "false" for both foreground
+        #     services, or Android would stop them with the task
+        #     before onTaskRemoved even mattered.
         # (3) Dead buttons while the app is alive: the inserted
         #     updateTrack() now re-initializes the plugin when its
         #     notification object is gone (activity/bridge
         #     recreation) instead of silently no-oping, so the web
         #     layer's periodic full re-sync (media-session.ts) can
         #     always rebuild a stale notification in place.
-        # (4) Disconnect repair (2026-12-11): updateTrack also
+        # (4) Command queue (2026-12-12): a shade tap that arrives
+        #     while the WebView/JS is paused, throttled or being
+        #     recreated used to depend solely on a document event
+        #     reaching live JS -- if it did not, the tap vanished
+        #     (the rare remaining dead-controls report).
+        #     controlsNotification now ALSO stamps every command
+        #     with a sequence number + timestamp and queues it
+        #     natively; the web layer drains the queue on its
+        #     heartbeat and on resume (drainPendingCommands),
+        #     deduplicating by sequence against the fast event
+        #     path, so no tap is silently dropped and none applies
+        #     twice. The tap also wakes the WebView.
+        # (5) Cover art (2026-12-12): updateNotification clears
+        #     the cached cover bitmap when the new cover is empty,
+        #     so a song without artwork never inherits the previous
+        #     song's picture (the web layer now passes the file's
+        #     embedded artwork thumbnail -- see ArtworkPlugin).
+        # (6) Disconnect repair (2026-12-11): updateTrack also
         #     re-initializes when the MEDIA SESSION is gone (not
         #     only the notification object — a live notification
         #     with a dead session shows frozen elapsed time and
@@ -813,6 +1184,7 @@ jobs:
           controls_path = base + "/CapacitorMusicControls.java"
           callback_path = base + "/MediaSessionCallback.java"
           connection_path = base + "/MusicControlsServiceConnection.java"
+          notification_path = base + "/MusicControlsNotification.java"
           killer_path = base + "/MusicControlsNotificationKiller.java"
           MARKER = "VeloTone patch"
           def patch(path, pairs):
@@ -863,6 +1235,12 @@ jobs:
               ("PlaybackStateCompat.ACTION_PAUSE | PlaybackStateCompat.ACTION_SKIP_TO_NEXT",
                "PlaybackStateCompat.ACTION_PAUSE | PlaybackStateCompat.ACTION_SEEK_TO | PlaybackStateCompat.ACTION_SKIP_TO_NEXT",
                1),
+              ("private MusicControlsServiceConnection mConnection;",
+               "private MusicControlsServiceConnection mConnection;\n\t// VeloTone patch: native command queue. Every shade/lock-screen\n\t// command is stamped with a sequence number and timestamp and\n\t// queued here as well as fired at JS, so a tap that arrives\n\t// while the WebView is paused/throttled/recreating is drained\n\t// and applied by the web layer instead of vanishing. Static:\n\t// it must survive plugin/activity recreation within the process.\n\tprivate static final java.util.concurrent.ConcurrentLinkedQueue<JSObject> pendingCommands = new java.util.concurrent.ConcurrentLinkedQueue<JSObject>();\n\tprivate static final java.util.concurrent.atomic.AtomicLong commandSeq = new java.util.concurrent.atomic.AtomicLong(0);",
+               1),
+              ('\tpublic void controlsNotification(JSObject ret){\n\n\t\tLog.i(TAG, "controlsNotification fired "  + ret.getString("message"));\n\t\t// notifyListeners("controlsNotification", ret);\n\t\tthis.bridge.triggerJSEvent("controlsNotification", "document", ret.toString());\n\n  }',
+               '\tpublic void controlsNotification(JSObject ret){\n\n\t\tLog.i(TAG, "controlsNotification fired "  + ret.getString("message"));\n\t\t// VeloTone patch: stamp + queue every command BEFORE the\n\t\t// fast JS event, so the web layer can drain and apply any\n\t\t// tap the event missed (paused/throttled/recreated\n\t\t// WebView) and deduplicate by sequence number. Destroy is\n\t\t// handled natively and never queued.\n\t\ttry {\n\t\t\tlong seq = commandSeq.incrementAndGet();\n\t\t\tret.put("seq", seq);\n\t\t\tret.put("atMs", System.currentTimeMillis());\n\t\t\tif (!"music-controls-destroy".equals(ret.getString("message"))) {\n\t\t\t\tpendingCommands.add(new JSObject(ret.toString()));\n\t\t\t\twhile (pendingCommands.size() > 50) {\n\t\t\t\t\tpendingCommands.poll();\n\t\t\t\t}\n\t\t\t}\n\t\t} catch (Exception ignored) {\n\t\t\t// Queueing must never break the fast path below.\n\t\t}\n\t\t// notifyListeners("controlsNotification", ret);\n\t\ttry {\n\t\t\t// Wake the WebView so a throttled page processes the\n\t\t\t// tap now instead of whenever it next thaws.\n\t\t\tif (this.bridge != null && this.bridge.getWebView() != null) {\n\t\t\t\tthis.bridge.getWebView().post(new Runnable() {\n\t\t\t\t\t@Override\n\t\t\t\t\tpublic void run() {\n\t\t\t\t\t\ttry {\n\t\t\t\t\t\t\tbridge.getWebView().dispatchWindowVisibilityChanged(android.view.View.VISIBLE);\n\t\t\t\t\t\t} catch (Exception ignored) {}\n\t\t\t\t\t}\n\t\t\t\t});\n\t\t\t}\n\t\t\tthis.bridge.triggerJSEvent("controlsNotification", "document", ret.toString());\n\t\t} catch (Exception ignored) {\n\t\t\t// Bridge gone (task removed / activity recreated): the\n\t\t\t// queued command above is drained when JS returns.\n\t\t}\n\n  }\n\n\t@PluginMethod()\n\tpublic void drainPendingCommands(PluginCall call) {\n\t\t// VeloTone patch: hand the web layer every queued command\n\t\t// (and clear the queue). Called on the web heartbeat and\n\t\t// on resume; sequence numbers deduplicate against the\n\t\t// fast document-event path.\n\t\tJSONArray commands = new JSONArray();\n\t\tJSObject next;\n\t\twhile ((next = pendingCommands.poll()) != null) {\n\t\t\tcommands.put(next);\n\t\t}\n\t\tJSObject ret = new JSObject();\n\t\tret.put("commands", commands);\n\t\tcall.resolve(ret);\n\t}',
+               1),
               ("PlaybackStateCompat.ACTION_PLAY | PlaybackStateCompat.ACTION_SKIP_TO_NEXT",
                "PlaybackStateCompat.ACTION_PLAY | PlaybackStateCompat.ACTION_SEEK_TO | PlaybackStateCompat.ACTION_SKIP_TO_NEXT",
                1),
@@ -877,9 +1255,14 @@ jobs:
                '        // VeloTone patch: never DETACH the notification from the\n        // foreground service. The stock code calls\n        // clearForeground() (STOP_FOREGROUND_DETACH) whenever\n        // playback pauses, leaving the notification posted but\n        // unowned: when Android later kills the process, a\n        // detached notification is not removed with it, so it\n        // stays in the shade forever with buttons whose\n        // PendingIntents reach a receiver that no longer exists\n        // -- the orphaned zombie from the user video. Keeping it\n        // attached for its whole life means the system removes\n        // it the moment the service or process dies, and while\n        // the process lives its buttons keep working.\n        if (notification == null) {\n            this.service.stopForeground(true);\n        } else {\n            this.service.setForeground(notification, this.activity);\n        }',
                1),
           ])
+          patch(notification_path, [
+              ('\t\t// Check if the cover has changed\n\t\tif (!newInfos.cover.isEmpty() && (this.infos == null || !newInfos.cover.equals(this.infos.cover))){\n\t\t\tthis.getBitmapCover(newInfos.cover);\n\t\t}',
+               '\t\t// Check if the cover has changed\n\t\tif (!newInfos.cover.isEmpty() && (this.infos == null || !newInfos.cover.equals(this.infos.cover))){\n\t\t\tthis.getBitmapCover(newInfos.cover);\n\t\t}\n\t\t// VeloTone patch: a song without artwork must not inherit\n\t\t// the previous song\'s cover bitmap.\n\t\tif (newInfos.cover.isEmpty()) {\n\t\t\tthis.bitmapCover = null;\n\t\t}',
+               1),
+          ])
           patch(killer_path, [
               ('\tpublic void onTaskRemoved(Intent intent) {\n\t\tLog.i(TAG, "onTaskRemoved");\n\n\t\tmNM = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);\n\t\tmNM.cancel(NOTIFICATION_ID);\n\t}',
-               '\tpublic void onTaskRemoved(Intent intent) {\n\t\tLog.i(TAG, "onTaskRemoved");\n\n\t\tmNM = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);\n\t\tmNM.cancel(NOTIFICATION_ID);\n\n\t\t// VeloTone patch: the user removed the app task, so the\n\t\t// media notification must die with it. Cancelling alone\n\t\t// is not enough while this service is in the foreground\n\t\t// state -- the system keeps a foreground notification\n\t\t// until the service leaves foreground or stops -- so do\n\t\t// both, and stop the service itself.\n\t\tthis.stopForeground(true);\n\t\tthis.stopSelf();\n\t}',
+               '\tpublic void onTaskRemoved(Intent intent) {\n\t\tLog.i(TAG, "onTaskRemoved");\n\n\t\t// VeloTone patch (2026-12-12): do NOTHING. Removing\n\t\t// VeloTone from the Recents tab must not stop the music\n\t\t// or kill the media notification -- other players keep\n\t\t// playing, and the user asked for the same. The stock\n\t\t// code cancelled the notification here and an earlier\n\t\t// VeloTone patch stopped the service; both are gone.\n\t\t// This foreground media service (START_STICKY,\n\t\t// stopWithTask="false" via the manifest override) and\n\t\t// its notification with working controls survive the\n\t\t// swipe; playback stops from the notification controls\n\t\t// or inside the app, exactly like other players.\n\t}',
                1),
           ])
           print("capacitor-music-controls-plugin progress patch applied")
@@ -1001,7 +1384,30 @@ jobs:
           # The media notification (song title, artist, play/pause,
           # previous/next) is posted by the capacitor-music-controls
           # plugin's own foreground service, which the plugin declares
-          # in its own manifest — no service is declared here.
+          # in its own manifest — no service is declared here. BUT the
+          # plugin declares that service stopWithTask="true", which
+          # makes Android stop it (and the notification) when the
+          # user swipes VeloTone from Recents. The user asked for
+          # playback to keep going like other players (2026-12-12),
+          # so the app manifest overrides stopWithTask to "false"
+          # for both foreground services (tools:replace); together
+          # with the no-op onTaskRemoved patch, the services and
+          # the notification survive the swipe and stopping happens
+          # from the notification controls or in-app.
+          if 'xmlns:tools=' not in xml:
+              xml = xml.replace('<manifest', '<manifest xmlns:tools="http://schemas.android.com/tools"', 1)
+              print("tools namespace added to AndroidManifest.xml")
+          if 'MusicControlsNotificationKiller' not in xml:
+              services = (
+                  '        <service android:name="com.ingageco.capacitormusiccontrols.MusicControlsNotificationKiller"\n'
+                  '            android:stopWithTask="false" tools:replace="android:stopWithTask" />\n'
+                  '        <service android:name="ar.com.anura.plugins.backgroundmode.BackgroundModeService"\n'
+                  '            android:stopWithTask="false" tools:replace="android:stopWithTask" />\n'
+              )
+              xml = xml.replace("</application>", services + "    </application>", 1)
+              print("stopWithTask=false overrides injected into AndroidManifest.xml")
+          else:
+              print("stopWithTask overrides already present in AndroidManifest.xml")
           if "com.google.android.gms.ads.APPLICATION_ID" in xml:
               print("AdMob App ID already present in AndroidManifest.xml")
           else:
