@@ -8,7 +8,7 @@ on:
 
 jobs:
   build:
-    name: Build debug APK
+    name: Build debug and release APKs
     runs-on: ubuntu-latest
 
     steps:
@@ -1141,6 +1141,112 @@ jobs:
           print("VeloTone launcher icon installed into", res)
           PYEOF
 
+      - name: Check for release signing secrets
+        # Stores (Amazon Appstore first) reject debug-signed APKs, so
+        # the workflow also builds a release-signed APK — but only
+        # when the signing secrets exist in the repository
+        # (KEYSTORE_PASSPHRASE, KEYSTORE_PASSWORD, KEY_ALIAS,
+        # KEY_PASSWORD) AND the encrypted keystore is committed at
+        # signing/velotone-release.keystore.enc. Secrets cannot be
+        # tested in a step 'if:' directly, so this step maps them to
+        # env vars, checks the encrypted file, and reports one output
+        # the release steps gate on. Without the secrets or the
+        # encrypted file every release step below skips gracefully
+        # and the debug APK is still produced.
+        id: signing
+        env:
+          KEYSTORE_PASSPHRASE: ${{ secrets.KEYSTORE_PASSPHRASE }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_PASSPHRASE" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets not set — skipping the release build, debug APK only."
+          elif [ ! -f signing/velotone-release.keystore.enc ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "signing/velotone-release.keystore.enc not found — skipping the release build, debug APK only."
+          else
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets and encrypted keystore found — a release-signed APK will be built too."
+          fi
+
+      - name: Decrypt the release keystore
+        # The encrypted keystore is committed in the repository at
+        # signing/velotone-release.keystore.enc (AES-256-CBC, PBKDF2,
+        # salted); it is decrypted with the KEYSTORE_PASSPHRASE
+        # repository secret (passed via the environment, never on the
+        # command line) into the runner's temp folder — the plain
+        # keystore never enters the repository — and the release
+        # build step passes its path to Gradle as KEYSTORE_PATH. A
+        # wrong passphrase fails this step (and the release build)
+        # loudly instead of producing a silently unsigned APK; the
+        # debug APK above is unaffected either way.
+        if: steps.signing.outputs.available == 'true'
+        env:
+          KEYSTORE_PASSPHRASE: ${{ secrets.KEYSTORE_PASSPHRASE }}
+        run: |
+          if ! openssl enc -d -aes-256-cbc -pbkdf2 -in signing/velotone-release.keystore.enc -out "$RUNNER_TEMP/velotone-release.keystore" -pass env:KEYSTORE_PASSPHRASE; then
+            echo "::error::Could not decrypt signing/velotone-release.keystore.enc — check the KEYSTORE_PASSPHRASE secret."
+            rm -f "$RUNNER_TEMP/velotone-release.keystore"
+            exit 1
+          fi
+          chmod 600 "$RUNNER_TEMP/velotone-release.keystore"
+          test -s "$RUNNER_TEMP/velotone-release.keystore"
+          echo "Release keystore decrypted to $RUNNER_TEMP/velotone-release.keystore"
+
+      - name: Add release signing to build.gradle
+        # Patches the generated android/app/build.gradle (like the
+        # other native patches above) with a signingConfigs.release
+        # that reads the keystore path and every credential from
+        # environment variables — nothing is hard-coded — and points
+        # buildTypes.release at it. The config is null-safe, so the
+        # debug build below still configures and builds exactly as
+        # before. Idempotent: a re-run detects the marker and skips.
+        # Fails loudly if the Capacitor template anchors are missing,
+        # so an unsigned "release" APK can never ship silently.
+        if: steps.signing.outputs.available == 'true'
+        run: |
+          python3 - <<'PYEOF'
+          import re, sys
+          path = "android/app/build.gradle"
+          with open(path, "r", encoding="utf-8") as f:
+              src = f.read()
+          MARKER = "VeloTone release signing"
+          if MARKER in src:
+              print("Release signing already present in build.gradle, skipping")
+              sys.exit(0)
+          build_types = re.search(r"(?m)^[ \t]*buildTypes\s*\{", src)
+          release_block = re.search(r"buildTypes\s*\{\s*release\s*\{", src)
+          if build_types is None or release_block is None:
+              print("ERROR: buildTypes/release anchors not found in " + path)
+              sys.exit(1)
+          signing = chr(10).join([
+              "    // VeloTone release signing: credentials come from GitHub",
+              "    // Actions secrets via environment variables (never",
+              "    // hard-coded); the keystore is decrypted into $RUNNER_TEMP",
+              "    // by an earlier workflow step and its path is passed as",
+              "    // KEYSTORE_PATH. Null-safe so the debug build still",
+              "    // configures when the secrets are absent.",
+              "    signingConfigs {",
+              "        release {",
+              '            storeFile System.getenv("KEYSTORE_PATH") ? file(System.getenv("KEYSTORE_PATH")) : null',
+              '            storePassword System.getenv("KEYSTORE_PASSWORD")',
+              '            keyAlias System.getenv("KEY_ALIAS")',
+              '            keyPassword System.getenv("KEY_PASSWORD")',
+              "        }",
+              "    }",
+              "",
+          ])
+          src = src[:build_types.start()] + signing + src[build_types.start():]
+          release_block = re.search(r"buildTypes\s*\{\s*release\s*\{", src)
+          insert = chr(10) + "            signingConfig signingConfigs.release"
+          src = src[:release_block.end()] + insert + src[release_block.end():]
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(src)
+          print("Release signing added to " + path)
+          PYEOF
+
       - name: Build the debug APK with Gradle
         working-directory: android
         run: ./gradlew assembleDebug
@@ -1150,4 +1256,26 @@ jobs:
         with:
           name: VeloTone-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Build the release APK with Gradle (store build)
+        # The store-ready, release-signed APK. Credentials reach
+        # Gradle only through these env vars (from repository
+        # secrets); KEYSTORE_PATH points at the keystore decrypted
+        # into $RUNNER_TEMP above.
+        if: steps.signing.outputs.available == 'true'
+        working-directory: android
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/velotone-release.keystore
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease
+
+      - name: Upload the release APK artifact
+        if: steps.signing.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: VeloTone-release-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
