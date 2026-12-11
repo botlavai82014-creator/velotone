@@ -429,6 +429,321 @@ jobs:
               print("SafFolderPlugin registered in MainActivity.java")
           PYEOF
 
+      - name: Install the native ringtone plugin
+        # "Set as ringtone / alarm / notification tone" needs one more
+        # small native plugin in the app itself: RingtonePlugin takes
+        # a song's stored reference (its SAF document URI — the file
+        # itself is never copied), finds the file's existing row in
+        # the phone's MediaStore, flags it IS_RINGTONE / IS_ALARM /
+        # IS_NOTIFICATION, and points Android's default tone for that
+        # kind at it via RingtoneManager. When the file has no
+        # MediaStore row yet, the plugin inserts one for the same file
+        # into the shared media collection (a database row pointing at
+        # the existing file — still no byte copy). Changing a system
+        # tone requires the "modify system settings" grant: when
+        # Settings.System.canWrite is false, the plugin opens the
+        # system's own settings screen for VeloTone and reports
+        # "needsPermission" so the web layer can explain in plain
+        # words (see ringtone.ts in the web app). This step writes the
+        # plugin's Java source into the generated Android project and
+        # registers it in MainActivity; it runs on every build, after
+        # the SafFolder step (whose MainActivity registration it
+        # appends to), and is idempotent.
+        run: |
+          python3 - <<'PYEOF'
+          import os, re, sys
+          pkg_dir = "android/app/src/main/java/com/velotone/offlineapp"
+          os.makedirs(pkg_dir, exist_ok=True)
+          java_source = r'''package com.velotone.offlineapp;
+
+          import android.content.ContentResolver;
+          import android.content.ContentUris;
+          import android.content.ContentValues;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.media.RingtoneManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.provider.DocumentsContract;
+          import android.provider.MediaStore;
+          import android.provider.Settings;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.File;
+          import java.util.Locale;
+
+          /**
+           * VeloTone's own ringtone setter. setTone receives a library
+           * song's stored reference (a SAF document URI or a file
+           * path) and makes that song the phone's default ringtone,
+           * alarm tone, or notification tone. The song's bytes are
+           * never copied: the preferred path flags the file's EXISTING
+           * MediaStore row (IS_RINGTONE / IS_ALARM / IS_NOTIFICATION)
+           * and points RingtoneManager at it; the fallback inserts a
+           * MediaStore row for the same file into the shared media
+           * collection, which is a database row pointing at the
+           * existing file, not a copy of it. Changing a system tone
+           * requires the "modify system settings" grant
+           * (Settings.System.canWrite): without it, this plugin opens
+           * the system's own screen for VeloTone and reports
+           * "needsPermission", and the web layer explains and lets the
+           * user tap again. Every failure is reported as a status,
+           * never thrown across the bridge.
+           */
+          @CapacitorPlugin(name = "Ringtone")
+          public class RingtonePlugin extends Plugin {
+
+              @PluginMethod
+              public void setTone(PluginCall call) {
+                  String uriString = call.getString("uri");
+                  String kind = call.getString("kind");
+                  if (kind == null) {
+                      kind = "ringtone";
+                  }
+                  String title = call.getString("title");
+                  if (title == null) {
+                      title = "VeloTone song";
+                  }
+                  if (uriString == null || uriString.length() == 0) {
+                      resolveStatus(call, "failed");
+                      return;
+                  }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                          && !Settings.System.canWrite(getContext())) {
+                      try {
+                          Intent intent = new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS);
+                          intent.setData(Uri.parse("package:" + getContext().getPackageName()));
+                          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                          getContext().startActivity(intent);
+                      } catch (Exception ignored) {
+                          // No settings screen available: the status
+                          // below still tells the web layer the grant
+                          // is missing.
+                      }
+                      resolveStatus(call, "needsPermission");
+                      return;
+                  }
+                  try {
+                      Uri mediaUri = findOrInsertMediaRow(uriString, kind, title);
+                      if (mediaUri == null) {
+                          resolveStatus(call, "failed");
+                          return;
+                      }
+                      int type = RingtoneManager.TYPE_RINGTONE;
+                      if ("alarm".equals(kind)) {
+                          type = RingtoneManager.TYPE_ALARM;
+                      } else if ("notification".equals(kind)) {
+                          type = RingtoneManager.TYPE_NOTIFICATION;
+                      }
+                      RingtoneManager.setActualDefaultRingtoneUri(getContext(), type, mediaUri);
+                      resolveStatus(call, "ok");
+                  } catch (Exception ex) {
+                      resolveStatus(call, "failed");
+                  }
+              }
+
+              private void resolveStatus(PluginCall call, String status) {
+                  JSObject out = new JSObject();
+                  out.put("status", status);
+                  call.resolve(out);
+              }
+
+              private String flagColumnFor(String kind) {
+                  if ("alarm".equals(kind)) {
+                      return MediaStore.Audio.Media.IS_ALARM;
+                  }
+                  if ("notification".equals(kind)) {
+                      return MediaStore.Audio.Media.IS_NOTIFICATION;
+                  }
+                  return MediaStore.Audio.Media.IS_RINGTONE;
+              }
+
+              private Uri findOrInsertMediaRow(String ref, String kind, String title) {
+                  ContentResolver resolver = getContext().getContentResolver();
+                  Uri audioCollection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+                  Uri direct = mediaUriFromRef(ref);
+                  if (direct != null) {
+                      flagRow(resolver, direct, kind);
+                      return direct;
+                  }
+                  String path = filePathFromRef(ref);
+                  if (path == null || path.length() == 0) {
+                      return null;
+                  }
+                  Uri existing = queryByPath(resolver, audioCollection, path);
+                  if (existing != null) {
+                      flagRow(resolver, existing, kind);
+                      return existing;
+                  }
+                  // Fallback: the file was never indexed by the media
+                  // scanner. Insert a row for the SAME file into the
+                  // shared media collection; the row points at the
+                  // existing file — no audio bytes are copied.
+                  ContentValues values = new ContentValues();
+                  values.put(MediaStore.Audio.Media.DATA, path);
+                  values.put(MediaStore.Audio.Media.TITLE, title);
+                  values.put(MediaStore.Audio.Media.MIME_TYPE, mimeForPath(path));
+                  values.put(flagColumnFor(kind), 1);
+                  values.put(MediaStore.Audio.Media.IS_MUSIC, 0);
+                  try {
+                      return resolver.insert(audioCollection, values);
+                  } catch (Exception ex) {
+                      return null;
+                  }
+              }
+
+              private void flagRow(ContentResolver resolver, Uri mediaUri, String kind) {
+                  try {
+                      ContentValues values = new ContentValues();
+                      values.put(flagColumnFor(kind), 1);
+                      resolver.update(mediaUri, values, null, null);
+                  } catch (Exception ignored) {
+                      // The default-tone pointer set by the caller is
+                      // what actually makes the song ring; the flag
+                      // only controls which system pickers list it, so
+                      // a failed flag write is not fatal.
+                  }
+              }
+
+              private Uri queryByPath(ContentResolver resolver, Uri collection, String path) {
+                  Cursor cursor = null;
+                  try {
+                      cursor = resolver.query(collection,
+                              new String[] { MediaStore.Audio.Media._ID },
+                              MediaStore.Audio.Media.DATA + " = ?",
+                              new String[] { path }, null);
+                      if (cursor != null && cursor.moveToFirst()) {
+                          long id = cursor.getLong(0);
+                          return ContentUris.withAppendedId(collection, id);
+                      }
+                  } catch (Exception ignored) {
+                  } finally {
+                      if (cursor != null) {
+                          cursor.close();
+                      }
+                  }
+                  return null;
+              }
+
+              private Uri mediaUriFromRef(String ref) {
+                  try {
+                      if (ref.startsWith("content://media/")) {
+                          return Uri.parse(ref);
+                      }
+                      Uri uri = Uri.parse(ref);
+                      if (DocumentsContract.isDocumentUri(getContext(), uri)) {
+                          String docId = DocumentsContract.getDocumentId(uri);
+                          if (docId != null && docId.startsWith("audio:")) {
+                              long id = Long.parseLong(docId.substring("audio:".length()));
+                              return ContentUris.withAppendedId(
+                                      MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id);
+                          }
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  return null;
+              }
+
+              private String filePathFromRef(String ref) {
+                  try {
+                      if (!ref.startsWith("content://") && !ref.startsWith("file://")) {
+                          return ref;
+                      }
+                      if (ref.startsWith("file://")) {
+                          return Uri.parse(ref).getPath();
+                      }
+                      Uri uri = Uri.parse(ref);
+                      if (DocumentsContract.isDocumentUri(getContext(), uri)) {
+                          String docId = DocumentsContract.getDocumentId(uri);
+                          if (docId == null) {
+                              return null;
+                          }
+                          int colon = docId.indexOf(':');
+                          if (colon < 0) {
+                              return null;
+                          }
+                          String volume = docId.substring(0, colon);
+                          String relative = docId.substring(colon + 1);
+                          String base;
+                          if ("primary".equals(volume)) {
+                              base = Environment.getExternalStorageDirectory().getAbsolutePath();
+                          } else if ("home".equals(volume)) {
+                              base = Environment.getExternalStorageDirectory().getAbsolutePath()
+                                      + File.separator + "Documents";
+                          } else {
+                              base = "/storage/" + volume;
+                          }
+                          return base + File.separator + relative;
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  return null;
+              }
+
+              private String mimeForPath(String path) {
+                  String lower = path.toLowerCase(Locale.ROOT);
+                  if (lower.endsWith(".mp3")) {
+                      return "audio/mpeg";
+                  }
+                  if (lower.endsWith(".m4a")) {
+                      return "audio/mp4";
+                  }
+                  if (lower.endsWith(".wav")) {
+                      return "audio/wav";
+                  }
+                  if (lower.endsWith(".ogg") || lower.endsWith(".oga")) {
+                      return "audio/ogg";
+                  }
+                  if (lower.endsWith(".flac")) {
+                      return "audio/flac";
+                  }
+                  if (lower.endsWith(".aac")) {
+                      return "audio/aac";
+                  }
+                  return "audio/*";
+              }
+          }
+          '''
+          with open(os.path.join(pkg_dir, "RingtonePlugin.java"), "w", encoding="utf-8") as f:
+              f.write(java_source)
+          print("RingtonePlugin.java written")
+          main_path = os.path.join(pkg_dir, "MainActivity.java")
+          with open(main_path, "r", encoding="utf-8") as f:
+              main_src = f.read()
+          if "RingtonePlugin" in main_src:
+              print("RingtonePlugin already registered in MainActivity.java")
+          elif "registerPlugin(SafFolderPlugin.class);" in main_src:
+              new_src = main_src.replace(
+                  "registerPlugin(SafFolderPlugin.class);",
+                  "registerPlugin(SafFolderPlugin.class);\n        registerPlugin(RingtonePlugin.class);",
+                  1)
+              with open(main_path, "w", encoding="utf-8") as f:
+                  f.write(new_src)
+              print("RingtonePlugin registered in MainActivity.java")
+          else:
+              replacement = chr(10).join([
+                  "public class MainActivity extends BridgeActivity {",
+                  "    @Override",
+                  "    public void onCreate(android.os.Bundle savedInstanceState) {",
+                  "        registerPlugin(SafFolderPlugin.class);",
+                  "        registerPlugin(RingtonePlugin.class);",
+                  "        super.onCreate(savedInstanceState);",
+                  "    }",
+                  "}",
+              ])
+              new_src, count = re.subn(r"public class MainActivity extends BridgeActivity \{\s*\}", replacement, main_src)
+              if count == 0:
+                  print("ERROR: could not patch MainActivity.java to register RingtonePlugin")
+                  sys.exit(1)
+              with open(main_path, "w", encoding="utf-8") as f:
+                  f.write(new_src)
+              print("RingtonePlugin registered in MainActivity.java")
+          PYEOF
+
       - name: Patch the music-controls plugin — notification progress, seek bar and lifecycle
         # The pinned capacitor-music-controls-plugin 6.1.0 can never
         # show progress in the media notification: its
@@ -645,6 +960,12 @@ jobs:
           #   background-mode plugin's manifest declares it too; the
           #   app declares it itself so the request can never be lost
           #   to a plugin change.)
+          # - WRITE_SETTINGS: the "modify system settings" grant the
+          #   ringtone feature is built on — Android only lets an app
+          #   change the default ringtone / alarm / notification tone
+          #   while it holds that grant (Settings.System.canWrite);
+          #   the Ringtone plugin checks it and opens the system's own
+          #   grant screen for VeloTone when it is missing.
           permissions = (
               '    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />\n'
               '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n'
@@ -653,6 +974,7 @@ jobs:
               '    <uses-permission android:name="android.permission.WAKE_LOCK" />\n'
               '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n'
               '    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />\n'
+              '    <uses-permission android:name="android.permission.WRITE_SETTINGS" />\n'
           )
           if "android.permission.READ_MEDIA_AUDIO" not in xml:
               if "<application" not in xml:
