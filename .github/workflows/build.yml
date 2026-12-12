@@ -1147,6 +1147,8 @@ jobs:
           import android.media.MediaPlayer;
           import android.media.audiofx.BassBoost;
           import android.media.audiofx.Equalizer;
+          import android.media.MediaDescription;
+          import android.media.browse.MediaBrowser;
           import android.media.session.MediaSession;
           import android.media.session.PlaybackState;
           import android.net.Uri;
@@ -1154,7 +1156,11 @@ jobs:
           import android.util.Log;
           import android.view.KeyEvent;
           import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
           import java.util.ArrayList;
+          import java.util.LinkedList;
           import java.util.List;
           import java.util.Random;
           import org.json.JSONArray;
@@ -1269,6 +1275,41 @@ jobs:
               private static boolean notificationDismissed = false;
               private static BroadcastReceiver noisyReceiver = null;
 
+              // ---- single-owner rework state (2026-12-12) -------------------------
+              // The engine is now the ONLY owner of the media session,
+              // the notification and the foreground service, from the
+              // first engaged playback (not just after a swipe). The
+              // session/notification live in PlaybackService (a
+              // MediaBrowserService, so Android media resumption can
+              // bind it after full process death); the activity and
+              // WebView only mirror state in and receive commands out.
+              private static Service serviceRef = null;
+              // Last time the live JS layer contacted the engine (any
+              // Playback plugin call). Shade commands forward to JS
+              // only while this is fresh; otherwise they apply
+              // natively at once — a tap never lands on a dead owner.
+              private static long lastJsContactMs = 0;
+              private static final long JS_ALIVE_WINDOW_MS = 4000;
+              // Bumped every time a new WebView/plugin generation
+              // registers: a stale generation's destroy can no longer
+              // clear the live generation's command listener or mark
+              // the web layer dead.
+              private static int webGeneration = 0;
+              private static Object commandListenerOwner = null;
+              private static CommandListener commandListener = null;
+              private static final LinkedList<JSONObject> pendingCommands =
+                      new LinkedList<JSONObject>();
+              private static long commandSeq = 0;
+              private static long lastPersistMs = 0;
+              private static long lastSessionPushMs = 0;
+              private static final String MIRROR_FILE = "velotone-mirror.json";
+
+              /** Engine -> JS transport command delivery (live events;
+               *  the persisted queue below is the backup channel). */
+              public interface CommandListener {
+                  void onCommand(String message, long seq, long atMs, long seekMs);
+              }
+
               private PlaybackEngine() {}
 
               // ---- mirror intake (web layer -> engine) -------------------------------
@@ -1328,6 +1369,7 @@ jobs:
                           if (mirrorIsPlaying) {
                               notificationDismissed = false;
                           }
+                          noteJsContactLocked();
                           if (active && activate) {
                               // The user picked a song in-app while the engine
                               // owns playback: load it here, at once.
@@ -1335,7 +1377,19 @@ jobs:
                           } else if (active) {
                               applyEffectsLocked();
                               applyVolumeLocked();
+                          } else {
+                              // The engine owns the panel from the first
+                              // engaged playback: make sure the service
+                              // and the ONE session exist and show the
+                              // mirrored state while the web player plays.
+                              ensureServiceLocked();
+                              createSessionLocked();
+                              Track current = currentTrackLocked();
+                              if (current != null) loadCoverLocked(current);
+                              updateSessionLocked();
+                              postNotificationLocked(null);
                           }
+                          persistMirrorLocked(true);
                       } catch (Exception ex) {
                           Log.w(TAG, "setMirror failed", ex);
                       }
@@ -1344,10 +1398,18 @@ jobs:
 
               public static void updateMirrorPosition(double positionSec, boolean isPlaying, long updatedAtMs) {
                   synchronized (LOCK) {
+                      noteJsContactLocked();
                       if (active) return;
                       mirrorPositionSec = Math.max(0, positionSec);
                       mirrorIsPlaying = isPlaying;
                       mirrorUpdatedAtMs = updatedAtMs > 0 ? updatedAtMs : System.currentTimeMillis();
+                      persistMirrorLocked(false);
+                      long now = System.currentTimeMillis();
+                      if (now - lastSessionPushMs > 900) {
+                          lastSessionPushMs = now;
+                          updateSessionLocked();
+                          postNotificationLocked(null);
+                      }
                   }
               }
 
@@ -1360,6 +1422,418 @@ jobs:
               public static boolean isActive() {
                   synchronized (LOCK) {
                       return active;
+                  }
+              }
+
+              // ---- single-owner helpers (2026-12-12) -------------------------------
+
+              private static void noteJsContactLocked() {
+                  lastJsContactMs = System.currentTimeMillis();
+                  // A live JS layer means the task/UI generation is
+                  // back: the stale task-removed flag from a previous
+                  // generation must not poison later decisions.
+                  taskRemoved = false;
+              }
+
+              private static boolean webAliveLocked() {
+                  return lastJsContactMs > 0
+                          && System.currentTimeMillis() - lastJsContactMs < JS_ALIVE_WINDOW_MS;
+              }
+
+              /** A new WebView/plugin generation registered itself.
+               *  Returns its generation number. */
+              public static int registerWebPlugin(Object owner, CommandListener listener) {
+                  synchronized (LOCK) {
+                      webGeneration += 1;
+                      commandListenerOwner = owner;
+                      commandListener = listener;
+                      noteJsContactLocked();
+                      return webGeneration;
+                  }
+              }
+
+              /** A plugin generation went away. Only the CURRENT
+               *  owner's unregister clears the listener; a stale
+               *  generation destroying late is a no-op — one of the
+               *  exact races that used to disconnect the panel. */
+              public static void unregisterWebPlugin(Object owner) {
+                  synchronized (LOCK) {
+                      if (commandListenerOwner == owner) {
+                          commandListenerOwner = null;
+                          commandListener = null;
+                          lastJsContactMs = 0;
+                      }
+                  }
+              }
+
+              /** The current WebView/plugin generation was destroyed.
+               *  If music was playing through the web player and the
+               *  engine is not already running it, the engine takes
+               *  over now (the Recents-swipe / back-out survival path,
+               *  previously triggered from the removed plugins). */
+              public static void onWebPluginDestroyed(Context context) {
+                  synchronized (LOCK) {
+                      if (context != null) {
+                          appContext = context.getApplicationContext();
+                      }
+                      if (!active && mirrorIsPlaying
+                              && index >= 0 && index < queue.size()) {
+                          ensureTakeover(appContext);
+                      }
+                  }
+              }
+
+              /** Queues one transport command for the JS layer and
+               *  also offers it to the live event listener. The queue
+               *  is drained by the next JS contact, so a command is
+               *  never lost when the event races a WebView reload;
+               *  the JS gate dedupes by sequence number. */
+              private static void queueCommandLocked(String message, long seekMs) {
+                  try {
+                      commandSeq += 1;
+                      JSONObject item = new JSONObject();
+                      item.put("message", message);
+                      item.put("seq", commandSeq);
+                      item.put("atMs", System.currentTimeMillis());
+                      if (seekMs >= 0) item.put("seekPosition", seekMs);
+                      pendingCommands.add(item);
+                      while (pendingCommands.size() > 50) {
+                          pendingCommands.removeFirst();
+                      }
+                      CommandListener listener = commandListener;
+                      if (listener != null) {
+                          try {
+                              listener.onCommand(message, commandSeq,
+                                      System.currentTimeMillis(), seekMs);
+                          } catch (Exception ignored) {}
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              /** JS drain: returns the queued commands and clears them. */
+              public static JSONArray drainCommandsJson() {
+                  synchronized (LOCK) {
+                      noteJsContactLocked();
+                      JSONArray out = new JSONArray();
+                      for (JSONObject item : pendingCommands) out.put(item);
+                      pendingCommands.clear();
+                      return out;
+                  }
+              }
+
+              /** The one routing rule for every transport command
+               *  (notification buttons, media session callbacks,
+               *  media buttons, resumption play):
+               *    engine playing       -> apply natively at once
+               *    web layer alive      -> forward to JS (it owns
+               *                            the actual audio element)
+               *    nobody alive         -> take over from the mirror
+               *                            (or its persisted copy) and
+               *                            apply natively
+               *  There is no fourth state, so a tap cannot fall
+               *  between owners — the disconnect class is closed. */
+              private static void routeTransportLocked(String message, long seekMs) {
+                  if (message == null) return;
+                  if (active) {
+                      handleShadeCommand(appContext, message, seekMs);
+                      return;
+                  }
+                  if (webAliveLocked()) {
+                      queueCommandLocked(message, seekMs);
+                      return;
+                  }
+                  if (index < 0 || index >= queue.size()) {
+                      loadPersistedMirrorLocked();
+                  }
+                  if (ensureTakeover(appContext)) {
+                      handleShadeCommand(appContext, message, seekMs);
+                  }
+              }
+
+              /** Persists the mirror (queue, position, settings) to
+               *  app-private storage. This is what makes resumption
+               *  work when the WebView/JS never ran in the new
+               *  process: the service rebuilds everything from this
+               *  file. Throttled for position-only updates. */
+              private static void persistMirrorLocked(boolean force) {
+                  if (appContext == null) return;
+                  long now = System.currentTimeMillis();
+                  if (!force && now - lastPersistMs < 5000) return;
+                  lastPersistMs = now;
+                  try {
+                      JSONObject root = new JSONObject();
+                      JSONArray items = new JSONArray();
+                      for (Track track : queue) {
+                          JSONObject item = new JSONObject();
+                          item.put("id", track.id);
+                          item.put("title", track.title);
+                          item.put("artist", track.artist);
+                          item.put("ref", track.ref);
+                          item.put("cover", track.cover);
+                          item.put("durationSec", track.durationSec);
+                          items.put(item);
+                      }
+                      root.put("queue", items);
+                      root.put("index", index);
+                      root.put("positionSec", active
+                              ? currentPositionLocked() : extrapolatedPositionLocked());
+                      root.put("isPlaying", active
+                              ? (isPlayerPlayingLocked() || wantPlay) : mirrorIsPlaying);
+                      root.put("shuffle", shuffle);
+                      root.put("repeat", repeat);
+                      JSONArray gains = new JSONArray();
+                      for (double gain : eqGains) gains.put(gain);
+                      root.put("eqGains", gains);
+                      root.put("bassLevel", bassLevel);
+                      root.put("volume", volume);
+                      File file = new File(appContext.getFilesDir(), MIRROR_FILE);
+                      File tmp = new File(appContext.getFilesDir(), MIRROR_FILE + ".tmp");
+                      FileOutputStream out = new FileOutputStream(tmp);
+                      out.write(root.toString().getBytes("UTF-8"));
+                      out.close();
+                      if (!tmp.renameTo(file)) {
+                          FileOutputStream direct = new FileOutputStream(file);
+                          direct.write(root.toString().getBytes("UTF-8"));
+                          direct.close();
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private static void loadPersistedMirrorLocked() {
+                  if (appContext == null) return;
+                  if (index >= 0 && index < queue.size()) return;
+                  try {
+                      File file = new File(appContext.getFilesDir(), MIRROR_FILE);
+                      if (!file.exists()) return;
+                      InputStream in = new FileInputStream(file);
+                      byte[] bytes = new byte[(int) file.length()];
+                      int read = 0;
+                      while (read < bytes.length) {
+                          int n = in.read(bytes, read, bytes.length - read);
+                          if (n < 0) break;
+                          read += n;
+                      }
+                      in.close();
+                      JSONObject mirror = new JSONObject(new String(bytes, 0, read, "UTF-8"));
+                      JSONArray items = mirror.optJSONArray("queue");
+                      if (items == null) return;
+                      List<Track> parsed = new ArrayList<Track>();
+                      for (int i = 0; i < items.length(); i++) {
+                          JSONObject item = items.optJSONObject(i);
+                          if (item == null) continue;
+                          Track track = new Track();
+                          track.id = item.optString("id", "");
+                          track.title = item.optString("title", "");
+                          track.artist = item.optString("artist", "");
+                          track.ref = item.optString("ref", "");
+                          track.cover = item.optString("cover", "");
+                          track.durationSec = item.optDouble("durationSec", 0);
+                          if (track.ref.length() > 0) parsed.add(track);
+                      }
+                      if (parsed.isEmpty()) return;
+                      queue = parsed;
+                      index = clampIndex(mirror.optInt("index", 0));
+                      mirrorPositionSec = Math.max(0, mirror.optDouble("positionSec", 0));
+                      mirrorIsPlaying = false;
+                      mirrorUpdatedAtMs = System.currentTimeMillis();
+                      shuffle = mirror.optBoolean("shuffle", false);
+                      repeat = normalizeRepeat(mirror.optString("repeat", "off"));
+                      JSONArray gains = mirror.optJSONArray("eqGains");
+                      if (gains != null) {
+                          for (int i = 0; i < eqGains.length && i < gains.length(); i++) {
+                              eqGains[i] = gains.optDouble(i, 0);
+                          }
+                      }
+                      bassLevel = mirror.optDouble("bassLevel", 0);
+                      volume = clamp01(mirror.optDouble("volume", 0.9));
+                  } catch (Exception ignored) {}
+              }
+
+              private static void deletePersistedMirrorLocked() {
+                  try {
+                      if (appContext != null) {
+                          new File(appContext.getFilesDir(), MIRROR_FILE).delete();
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              /** Starts PlaybackService (foreground) when it is not
+               *  already attached. Media-button / media-session
+               *  starts are exempt from background FGS limits. */
+              private static void ensureServiceLocked() {
+                  if (appContext == null || serviceRef != null) return;
+                  try {
+                      Intent intent = new Intent(appContext, PlaybackService.class);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          appContext.startForegroundService(intent);
+                      } else {
+                          appContext.startService(intent);
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              /** PlaybackService created (started or bound — including
+               *  a SystemUI bind for media resumption): attach it,
+               *  make sure the ONE session exists, hand the service
+               *  its token, and re-attach the notification if there
+               *  is anything to show. */
+              public static void attachService(Service service) {
+                  synchronized (LOCK) {
+                      try {
+                          if (service != null) {
+                              appContext = service.getApplicationContext();
+                              serviceRef = service;
+                          }
+                          if (index < 0 || index >= queue.size()) {
+                              loadPersistedMirrorLocked();
+                          }
+                          createSessionLocked();
+                          if (service instanceof android.service.media.MediaBrowserService
+                                  && session != null) {
+                              ((android.service.media.MediaBrowserService) service)
+                                      .setSessionToken(session.getSessionToken());
+                          }
+                          if (hasMirrorOrActive()) {
+                              Track track = currentTrackLocked();
+                              if (track != null) loadCoverLocked(track);
+                              updateSessionLocked();
+                              if (service != null) startForegroundLocked(service);
+                          }
+                      } catch (Exception ex) {
+                          Log.w(TAG, "attachService failed", ex);
+                      }
+                  }
+              }
+
+              /** PlaybackService start command: re-attach + foreground
+               *  with current state; media-button intents route their
+               *  key event through the same transport rule. */
+              public static void onServiceStart(Service service, Intent intent) {
+                  synchronized (LOCK) {
+                      attachService(service);
+                      if (intent != null
+                              && Intent.ACTION_MEDIA_BUTTON.equals(intent.getAction())) {
+                          handleMediaButtonEventLocked(intent);
+                      }
+                      if (service != null && hasMirrorOrActive()) {
+                          startForegroundLocked(service);
+                      }
+                  }
+              }
+
+              public static void detachService(Service service) {
+                  synchronized (LOCK) {
+                      if (serviceRef == service) {
+                          serviceRef = null;
+                      }
+                  }
+              }
+
+              private static void handleMediaButtonEventLocked(Intent intent) {
+                  KeyEvent event = (KeyEvent) intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                  if (event == null || event.getAction() != KeyEvent.ACTION_DOWN) return;
+                  int code = event.getKeyCode();
+                  String message = null;
+                  if (code == KeyEvent.KEYCODE_MEDIA_PLAY) message = "music-controls-play";
+                  else if (code == KeyEvent.KEYCODE_MEDIA_PAUSE
+                          || code == KeyEvent.KEYCODE_MEDIA_STOP) message = "music-controls-pause";
+                  else if (code == KeyEvent.KEYCODE_MEDIA_NEXT) message = "music-controls-next";
+                  else if (code == KeyEvent.KEYCODE_MEDIA_PREVIOUS) message = "music-controls-previous";
+                  else if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                          || code == KeyEvent.KEYCODE_HEADSETHOOK) {
+                      message = "music-controls-toggle-play-pause";
+                  } else if (code == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD) {
+                      message = "music-controls-fast-forward";
+                  } else if (code == KeyEvent.KEYCODE_MEDIA_REWIND) {
+                      message = "music-controls-rewind";
+                  }
+                  if (message != null) routeTransportLocked(message, -1);
+              }
+
+              /** Recent item for MediaBrowserService.onLoadChildren:
+               *  media resumption REQUIRES a playable child with a
+               *  real title/subtitle, and SystemUI asks for it with
+               *  the EXTRA_RECENT hint after process death — served
+               *  here from the persisted mirror. */
+              public static List<MediaBrowser.MediaItem> buildRecentItems() {
+                  synchronized (LOCK) {
+                      List<MediaBrowser.MediaItem> items =
+                              new ArrayList<MediaBrowser.MediaItem>();
+                      if (index < 0 || index >= queue.size()) {
+                          loadPersistedMirrorLocked();
+                      }
+                      Track track = currentTrackLocked();
+                      if (track == null) return items;
+                      MediaDescription.Builder description = new MediaDescription.Builder()
+                              .setMediaId(track.id.length() > 0 ? track.id : "velotone-current")
+                              .setTitle(track.title)
+                              .setSubtitle(track.artist);
+                      if (coverBitmap != null) {
+                          description.setIconBitmap(coverBitmap);
+                      }
+                      items.add(new MediaBrowser.MediaItem(
+                              description.build(), MediaBrowser.MediaItem.FLAG_PLAYABLE));
+                      return items;
+                  }
+              }
+
+              /** Notification-state sync from the web layer (the
+               *  engine owns the panel; this only updates its
+               *  state): the session + notification are created once
+               *  and updated in place from here, never rebuilt. */
+              public static void updatePlaybackState(Context context, JSONObject data) {
+                  synchronized (LOCK) {
+                      try {
+                          if (context != null) {
+                              appContext = context.getApplicationContext();
+                          }
+                          noteJsContactLocked();
+                          if (data == null) return;
+                          String trackId = data.optString("trackId", "");
+                          if (trackId.length() == 0) return;
+                          int found = -1;
+                          for (int i = 0; i < queue.size(); i++) {
+                              if (trackId.equals(queue.get(i).id)) { found = i; break; }
+                          }
+                          if (found >= 0) {
+                              index = found;
+                          } else if (queue.isEmpty()) {
+                              Track track = new Track();
+                              track.id = trackId;
+                              track.title = data.optString("title", "");
+                              track.artist = data.optString("artist", "");
+                              track.cover = data.optString("cover", "");
+                              queue = new ArrayList<Track>();
+                              queue.add(track);
+                              index = 0;
+                          } else {
+                              return;
+                          }
+                          Track track = currentTrackLocked();
+                          if (track == null) return;
+                          String title = data.optString("title", "");
+                          if (title.length() > 0) track.title = title;
+                          String artist = data.optString("artist", "");
+                          if (artist.length() > 0) track.artist = artist;
+                          double duration = data.optDouble("durationSec", 0);
+                          if (duration > 0) track.durationSec = duration;
+                          String cover = data.optString("cover", "");
+                          if (cover.length() > 0 && !cover.equals(track.cover)) {
+                              track.cover = cover;
+                          }
+                          mirrorIsPlaying = data.optBoolean("isPlaying", false);
+                          mirrorPositionSec = Math.max(0, data.optDouble("positionSec", 0));
+                          mirrorUpdatedAtMs = System.currentTimeMillis();
+                          if (mirrorIsPlaying) notificationDismissed = false;
+                          ensureServiceLocked();
+                          createSessionLocked();
+                          loadCoverLocked(track);
+                          updateSessionLocked();
+                          postNotificationLocked(null);
+                          persistMirrorLocked(false);
+                      } catch (Exception ex) {
+                          Log.w(TAG, "updatePlaybackState failed", ex);
+                      }
                   }
               }
 
@@ -1388,6 +1862,7 @@ jobs:
                           }
                           active = true;
                           createSessionLocked();
+                          ensureServiceLocked();
                           registerNoisyReceiverLocked();
                           double startPosition = extrapolatedPositionLocked();
                           // Post first, load second: the notification updates
@@ -1450,11 +1925,19 @@ jobs:
                           mirrorIsPlaying = isPlayerPlayingLocked();
                           mirrorUpdatedAtMs = System.currentTimeMillis();
                           releasePlayerLocked();
-                          releaseSessionLocked();
                           unregisterNoisyReceiverLocked();
                           abandonFocusLocked();
                           active = false;
                           wantPlay = false;
+                          // Single-owner rule: the session and the
+                          // notification are NOT released on handback.
+                          // They stay bound to the engine and simply
+                          // show the web player's mirrored state, so
+                          // the panel can never be left pointing at a
+                          // dead session (the old disconnect).
+                          updateSessionLocked();
+                          postNotificationLocked(null);
+                          persistMirrorLocked(true);
                       } catch (Exception ex) {
                           Log.w(TAG, "stopEngine failed", ex);
                       }
@@ -1479,6 +1962,7 @@ jobs:
                           queue = new ArrayList<Track>();
                           index = -1;
                           mirrorIsPlaying = false;
+                          deletePersistedMirrorLocked();
                           if (appContext != null) {
                               NotificationManager manager = (NotificationManager)
                                       appContext.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -1486,9 +1970,7 @@ jobs:
                                   manager.cancel(NOTIFICATION_ID);
                               }
                               stopServiceByNameLocked(
-                                      "com.ingageco.capacitormusiccontrols.MusicControlsNotificationKiller");
-                              stopServiceByNameLocked(
-                                      "ar.com.anura.plugins.backgroundmode.BackgroundModeService");
+                                      "com.velotone.offlineapp.PlaybackService");
                           }
                       } catch (Exception ex) {
                           Log.w(TAG, "stopAndClear failed", ex);
@@ -1557,9 +2039,7 @@ jobs:
                           : mirrorIsPlaying;
                   if (playing) {
                       notificationDismissed = false;
-                      if (active) {
-                          postNotificationLocked(null);
-                      }
+                      postNotificationLocked(null);
                       return;
                   }
                   notificationDismissed = true;
@@ -1567,18 +2047,20 @@ jobs:
                       shutdownAndReleaseLocked();
                       return;
                   }
-                  // Paused, task still present: end the services and clear
-                  // the mirror so nothing runs in the background, but keep
-                  // the process for the possibly-live UI.
+                  // Paused, task still present: end the service so
+                  // nothing runs in the background, but KEEP the
+                  // (persisted) mirror — it is what media resumption
+                  // restarts from later, and the live UI (if any)
+                  // still shows this song. The session is released
+                  // by the service's own destroy, never torn down
+                  // from under a live panel.
                   releasePlayerLocked();
-                  releaseSessionLocked();
                   unregisterNoisyReceiverLocked();
                   abandonFocusLocked();
                   active = false;
                   wantPlay = false;
-                  queue = new ArrayList<Track>();
-                  index = -1;
                   mirrorIsPlaying = false;
+                  persistMirrorLocked(true);
                   if (appContext != null) {
                       NotificationManager manager = (NotificationManager)
                               appContext.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -1586,9 +2068,7 @@ jobs:
                           manager.cancel(NOTIFICATION_ID);
                       }
                       stopServiceByNameLocked(
-                              "com.ingageco.capacitormusiccontrols.MusicControlsNotificationKiller");
-                      stopServiceByNameLocked(
-                              "ar.com.anura.plugins.backgroundmode.BackgroundModeService");
+                              "com.velotone.offlineapp.PlaybackService");
                   }
               }
 
@@ -1608,6 +2088,7 @@ jobs:
                       queue = new ArrayList<Track>();
                       index = -1;
                       mirrorIsPlaying = false;
+                      persistMirrorLocked(true);
                       if (appContext != null) {
                           NotificationManager manager = (NotificationManager)
                                   appContext.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -1615,9 +2096,7 @@ jobs:
                               manager.cancel(NOTIFICATION_ID);
                           }
                           stopServiceByNameLocked(
-                                  "com.ingageco.capacitormusiccontrols.MusicControlsNotificationKiller");
-                          stopServiceByNameLocked(
-                                  "ar.com.anura.plugins.backgroundmode.BackgroundModeService");
+                                  "com.velotone.offlineapp.PlaybackService");
                       }
                   } catch (Exception ignored) {
                   } finally {
@@ -1635,9 +2114,20 @@ jobs:
                *  for a dead or adopted JS layer and double-apply later). */
               public static boolean handleShadeCommand(Context context, String message, long seekMs) {
                   synchronized (LOCK) {
-                      if (!active || message == null) return false;
+                      if (message == null) return false;
                       if (context != null) {
                           appContext = context.getApplicationContext();
+                      }
+                      if (!active) {
+                          // Not the engine's song right now: forward to
+                          // the live web layer, or take over and apply
+                          // natively — the single routing rule.
+                          if (!"music-controls-destroy".equals(message)
+                                  && webAliveLocked()) {
+                              queueCommandLocked(message, seekMs);
+                              return true;
+                          }
+                          if (!ensureTakeover(appContext)) return false;
                       }
                       try {
                           if ("music-controls-play".equals(message)) {
@@ -1684,9 +2174,34 @@ jobs:
                           handleDismissedLocked(context);
                           return;
                       }
-                      if (!active) {
-                          // A tap after process recreation: rebuild from the
-                          // mirror if one survived, then apply the tap.
+                      if (!active && !ACTION_DISMISSED.equals(action)) {
+                          // Web layer alive and playing: the tap is
+                          // forwarded to it (it owns the audio element);
+                          // the engine must not start a second copy.
+                          String forward = null;
+                          if (ACTION_PLAY.equals(action)) forward = "music-controls-play";
+                          else if (ACTION_PAUSE.equals(action)) forward = "music-controls-pause";
+                          else if (ACTION_NEXT.equals(action)) forward = "music-controls-next";
+                          else if (ACTION_PREVIOUS.equals(action)) forward = "music-controls-previous";
+                          else if (ACTION_MEDIA_BUTTON.equals(action) && intent != null) {
+                              KeyEvent early = (KeyEvent) intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                              if (early != null && early.getAction() == KeyEvent.ACTION_DOWN) {
+                                  int code = early.getKeyCode();
+                                  if (code == KeyEvent.KEYCODE_MEDIA_PLAY) forward = "music-controls-play";
+                                  else if (code == KeyEvent.KEYCODE_MEDIA_PAUSE
+                                          || code == KeyEvent.KEYCODE_MEDIA_STOP) forward = "music-controls-pause";
+                                  else if (code == KeyEvent.KEYCODE_MEDIA_NEXT) forward = "music-controls-next";
+                                  else if (code == KeyEvent.KEYCODE_MEDIA_PREVIOUS) forward = "music-controls-previous";
+                                  else if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                                          || code == KeyEvent.KEYCODE_HEADSETHOOK) forward = "music-controls-toggle-play-pause";
+                              }
+                          }
+                          if (forward != null && webAliveLocked()) {
+                              queueCommandLocked(forward, -1);
+                              return;
+                          }
+                          // Nobody alive: rebuild from the mirror (or
+                          // its persisted copy), then apply the tap.
                           if (!ensureTakeover(context)) return;
                       }
                       try {
@@ -1766,6 +2281,7 @@ jobs:
 
               public static JSONObject getStateJson() {
                   synchronized (LOCK) {
+                      noteJsContactLocked();
                       JSONObject out = new JSONObject();
                       try {
                           Track track = currentTrackLocked();
@@ -2218,26 +2734,31 @@ jobs:
                               | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
                       session.setCallback(new MediaSession.Callback() {
                           @Override public void onPlay() {
-                              synchronized (LOCK) { playLocked(); }
+                              // Also the RESUMPTION entry point: SystemUI's
+                              // play tap on a cold-bound service lands here
+                              // with no JS alive; routeTransportLocked
+                              // takes over from the persisted mirror and
+                              // plays the last song at its last position.
+                              synchronized (LOCK) { routeTransportLocked("music-controls-play", -1); }
                           }
                           @Override public void onPause() {
-                              synchronized (LOCK) { pauseLocked(); }
+                              synchronized (LOCK) { routeTransportLocked("music-controls-pause", -1); }
                           }
                           @Override public void onSkipToNext() {
-                              synchronized (LOCK) { advanceLocked(1, false); }
+                              synchronized (LOCK) { routeTransportLocked("music-controls-next", -1); }
                           }
                           @Override public void onSkipToPrevious() {
-                              synchronized (LOCK) { advanceLocked(-1, false); }
+                              synchronized (LOCK) { routeTransportLocked("music-controls-previous", -1); }
                           }
                           @Override public void onSeekTo(long pos) {
-                              synchronized (LOCK) { seekLocked(Math.max(0, pos) / 1000.0); }
+                              synchronized (LOCK) { routeTransportLocked("music-controls-seek-to", Math.max(0, pos)); }
                           }
                           @Override public void onStop() {
-                              synchronized (LOCK) { pauseLocked(); }
+                              synchronized (LOCK) { routeTransportLocked("music-controls-pause", -1); }
                           }
                       });
-                      Intent mediaButton = new Intent(appContext, PlaybackReceiver.class);
-                      mediaButton.setAction(ACTION_MEDIA_BUTTON);
+                      Intent mediaButton = new Intent(appContext, MediaButtonReceiver.class);
+                      mediaButton.setAction(Intent.ACTION_MEDIA_BUTTON);
                       PendingIntent pending = PendingIntent.getBroadcast(appContext, 7825, mediaButton,
                               PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
                       session.setMediaButtonReceiver(pending);
@@ -2274,7 +2795,9 @@ jobs:
                           metadata.putBitmap(MediaMetadata.METADATA_KEY_ART, coverBitmap);
                       }
                       session.setMetadata(metadata.build());
-                      boolean playing = isPlayerPlayingLocked() || (wantPlay && !prepared);
+                      boolean playing = active
+                              ? (isPlayerPlayingLocked() || (wantPlay && !prepared))
+                              : mirrorIsPlaying;
                       long actions = PlaybackState.ACTION_PLAY
                               | PlaybackState.ACTION_PAUSE
                               | PlaybackState.ACTION_PLAY_PAUSE
@@ -2305,7 +2828,9 @@ jobs:
                   Track track = currentTrackLocked();
                   if (appContext == null || track == null) return null;
                   ensureChannelLocked();
-                  boolean playing = isPlayerPlayingLocked() || (wantPlay && !prepared);
+                  boolean playing = active
+                          ? (isPlayerPlayingLocked() || (wantPlay && !prepared))
+                          : mirrorIsPlaying;
                   Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                           ? new Notification.Builder(appContext, CHANNEL_ID)
                           : new Notification.Builder(appContext);
@@ -2369,10 +2894,24 @@ jobs:
               }
 
               private static void postNotificationLocked(Context serviceContext) {
-                  if (!active || appContext == null) return;
+                  if (appContext == null) return;
                   try {
+                      boolean playingNow = active
+                              ? (isPlayerPlayingLocked() || wantPlay)
+                              : mirrorIsPlaying;
+                      if (notificationDismissed && !playingNow) {
+                          // The user swiped this panel away while
+                          // paused: state pushes must not resurrect
+                          // it. Only an explicit play (which clears
+                          // the flag) brings it back.
+                          return;
+                      }
                       Notification notification = buildNotificationLocked();
                       if (notification == null) return;
+                      if (serviceRef != null) {
+                          startForegroundLocked(serviceRef);
+                          return;
+                      }
                       if (serviceContext instanceof Service) {
                           startForegroundLocked((Service) serviceContext);
                           return;
@@ -2480,6 +3019,10 @@ jobs:
           '''
           plugin_source = r'''package com.velotone.offlineapp;
 
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.PowerManager;
+          import android.provider.Settings;
           import com.getcapacitor.JSObject;
           import com.getcapacitor.Plugin;
           import com.getcapacitor.PluginCall;
@@ -2498,6 +3041,34 @@ jobs:
            */
           @CapacitorPlugin(name = "Playback")
           public class PlaybackPlugin extends Plugin {
+
+              /** New WebView generation: register as the engine's
+               *  command listener (generation-guarded natively, so a
+               *  stale generation's destroy cannot clear this one). */
+              @Override
+              public void load() {
+                  PlaybackEngine.registerWebPlugin(this,
+                          (message, seq, atMs, seekMs) -> {
+                              try {
+                                  JSObject data = new JSObject();
+                                  data.put("message", message);
+                                  data.put("seq", seq);
+                                  data.put("atMs", atMs);
+                                  if (seekMs >= 0) data.put("seekPosition", seekMs);
+                                  notifyListeners("playbackCommand", data);
+                              } catch (Exception ignored) {}
+                          });
+              }
+
+              /** This WebView generation is going away: unregister
+               *  (only if still current) and let the engine take
+               *  over if music was playing through the web player. */
+              @Override
+              public void handleOnDestroy() {
+                  PlaybackEngine.unregisterWebPlugin(this);
+                  PlaybackEngine.onWebPluginDestroyed(getContext());
+                  super.handleOnDestroy();
+              }
 
               @PluginMethod
               public void setMirror(PluginCall call) {
@@ -2554,6 +3125,56 @@ jobs:
                   } catch (Exception ignored) {}
                   call.resolve();
               }
+
+              /** Notification-state sync: the engine owns the panel;
+               *  this only updates the state it displays. */
+              @PluginMethod
+              public void updatePlaybackState(PluginCall call) {
+                  try {
+                      PlaybackEngine.updatePlaybackState(getContext(), call.getData());
+                  } catch (Exception ignored) {}
+                  call.resolve();
+              }
+
+              /** Returns (and clears) the engine's queued transport
+               *  commands — taps that arrived while JS was frozen or
+               *  recreating, each with a sequence number. */
+              @PluginMethod
+              public void drainPendingCommands(PluginCall call) {
+                  try {
+                      JSObject out = new JSObject();
+                      out.put("commands", PlaybackEngine.drainCommandsJson());
+                      call.resolve(out);
+                  } catch (Exception ignored) {
+                      call.resolve(new JSObject());
+                  }
+              }
+
+              @PluginMethod
+              public void isIgnoringBatteryOptimizations(PluginCall call) {
+                  JSObject out = new JSObject();
+                  boolean exempt = false;
+                  try {
+                      PowerManager manager = (PowerManager) getContext()
+                              .getSystemService(android.content.Context.POWER_SERVICE);
+                      exempt = manager != null && manager.isIgnoringBatteryOptimizations(
+                              getContext().getPackageName());
+                  } catch (Exception ignored) {}
+                  out.put("exempt", exempt);
+                  call.resolve(out);
+              }
+
+              @PluginMethod
+              public void requestIgnoreBatteryOptimizations(PluginCall call) {
+                  try {
+                      Intent intent = new Intent(
+                              Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                      intent.setData(Uri.parse("package:" + getContext().getPackageName()));
+                      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      getContext().startActivity(intent);
+                  } catch (Exception ignored) {}
+                  call.resolve();
+              }
           }
 
           '''
@@ -2583,10 +3204,125 @@ jobs:
           }
 
           '''
+          service_source = r'''package com.velotone.offlineapp;
+
+          import android.content.Intent;
+          import android.media.browse.MediaBrowser.MediaItem;
+          import android.os.Bundle;
+          import android.service.media.MediaBrowserService;
+          import java.util.List;
+
+          /**
+           * VeloTone's media service: the single owner of the media
+           * session and the media notification (2026-12-12 rework).
+           *
+           * It is a MediaBrowserService for one reason above all:
+           * Android media RESUMPTION. After the app fully closes,
+           * SystemUI (Samsung's Media output panel) binds this
+           * service, reads the session token set in onCreate, shows
+           * the recent item from onLoadChildren, and its play tap
+           * calls the session's onPlay — PlaybackEngine resumes the
+           * last song at its last position from the persisted
+           * mirror, without the app being opened first. Previously
+           * there was no MediaBrowserService at all, the session
+           * died with a plugin instance, and the panel's play tap
+           * had nothing alive to call: "Something went wrong in
+           * VeloTone. Try again in the app."
+           *
+           * The service is started (foreground, mediaPlayback) while
+           * playback is engaged and sticky-restarted by the system;
+           * it is never created/destroyed by activity or WebView
+           * lifecycle, which is what makes the notification panel
+           * impossible to disconnect by opening/closing the app.
+           */
+          public class PlaybackService extends MediaBrowserService {
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  PlaybackEngine.attachService(this);
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  PlaybackEngine.onServiceStart(this, intent);
+                  return START_STICKY;
+              }
+
+              @Override
+              public void onTaskRemoved(Intent rootIntent) {
+                  PlaybackEngine.onTaskRemoved(this);
+              }
+
+              @Override
+              public void onDestroy() {
+                  PlaybackEngine.detachService(this);
+                  super.onDestroy();
+              }
+
+              @Override
+              public BrowserRoot onGetRoot(String clientPackageName, int clientUid,
+                      Bundle rootHints) {
+                  // Any client may connect (SystemUI resumption
+                  // depends on it); browsing exposes only the
+                  // recent item below.
+                  return new BrowserRoot("velotone.root", null);
+              }
+
+              @Override
+              public void onLoadChildren(String parentId,
+                      Result<List<MediaItem>> result) {
+                  result.sendResult(PlaybackEngine.buildRecentItems());
+              }
+          }
+
+          '''
+          media_button_source = r'''package com.velotone.offlineapp;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Build;
+
+          /**
+           * Manifest-declared media-button receiver (exported, as
+           * Android requires for MEDIA_BUTTON): headset buttons and
+           * the system's media resumption intents reach this even
+           * when the process is dead. It starts PlaybackService
+           * (media starts are exempt from background foreground-
+           * service limits) and hands the key event to the engine,
+           * which routes it by the single transport rule.
+           */
+          public class MediaButtonReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  if (intent == null
+                          || !Intent.ACTION_MEDIA_BUTTON.equals(intent.getAction())) {
+                      return;
+                  }
+                  try {
+                      Intent service = new Intent(context, PlaybackService.class);
+                      service.setAction(Intent.ACTION_MEDIA_BUTTON);
+                      if (intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT) != null) {
+                          service.putExtra(Intent.EXTRA_KEY_EVENT,
+                                  intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT));
+                      }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          context.startForegroundService(service);
+                      } else {
+                          context.startService(service);
+                      }
+                  } catch (Exception ignored) {}
+              }
+          }
+
+          '''
           for name, source in [
               ("PlaybackEngine.java", engine_source),
               ("PlaybackPlugin.java", plugin_source),
               ("PlaybackReceiver.java", receiver_source),
+              ("PlaybackService.java", service_source),
+              ("MediaButtonReceiver.java", media_button_source),
           ]:
               with open(os.path.join(pkg_dir, name), "w", encoding="utf-8") as f:
                   f.write(source)
@@ -2609,264 +3345,596 @@ jobs:
               sys.exit(1)
           PYEOF
 
-      - name: Patch the music-controls plugin — notification progress, seek bar and lifecycle
-        # The pinned capacitor-music-controls-plugin 6.1.0 can never
-        # show progress in the media notification: its
-        # MusicControlsInfos never reads the duration/elapsed options
-        # the web layer sends, create() never puts
-        # METADATA_KEY_DURATION into the media session metadata, and
-        # setMediaPlaybackState() hard-codes
-        # PLAYBACK_POSITION_UNKNOWN — so Android's media notification
-        # has neither a total time nor a position: empty seek bar, no
-        # elapsed time (the user's notification-shade screenshot,
-        # 2026-12-10). No JS call can fix that (updateElapsed silently
-        # drops its elapsed argument), so this step patches the
-        # installed plugin sources in node_modules before Gradle
-        # compiles them: parse duration/elapsed, publish the duration
-        # as session metadata, remember the latest elapsed the web
-        # layer reports (create/updateIsPlaying/updateElapsed all
-        # carry it) and put that real position into the PlaybackState.
-        #
-        # The same step fixes three more stock defects behind the
-        # user's two screen recordings (2026-12-10):
-        # (1) No seek in the notification: the stock
-        #     MediaSessionCallback has no onSeekTo() and the
-        #     PlaybackState never advertises ACTION_SEEK_TO, so the
-        #     notification progress line could not be dragged. The
-        #     patch adds ACTION_SEEK_TO to both setActions() calls
-        #     and an onSeekTo() that forwards the target position to
-        #     the web layer as a "music-controls-seek-to" message.
-        # (2) The orphaned zombie notification: the stock
-        #     MusicControlsServiceConnection DETACHES the
-        #     notification from the foreground service whenever
-        #     playback pauses (STOP_FOREGROUND_DETACH via
-        #     clearForeground), so when Android later kills the
-        #     process the detached notification is never removed —
-        #     it stays in the shade with dead buttons. The patch
-        #     keeps the notification attached to the foreground
-        #     service for its whole life (the system removes it with
-        #     the service/process). The killer service's
-        #     onTaskRemoved is patched to do NOTHING (2026-12-12):
-        #     swiping VeloTone from Recents must not stop playback
-        #     or kill the notification -- other players keep
-        #     playing and the user asked for the same; stopping
-        #     happens from the notification controls or in-app.
-        #     The manifest step also overrides the plugin's
-        #     stopWithTask="true" to "false" for both foreground
-        #     services, or Android would stop them with the task
-        #     before onTaskRemoved even mattered.
-        # (3) Dead buttons while the app is alive: the inserted
-        #     updateTrack() now re-initializes the plugin when its
-        #     notification object is gone (activity/bridge
-        #     recreation) instead of silently no-oping, so the web
-        #     layer's periodic full re-sync (media-session.ts) can
-        #     always rebuild a stale notification in place.
-        # (4) Command queue (2026-12-12): a shade tap that arrives
-        #     while the WebView/JS is paused, throttled or being
-        #     recreated used to depend solely on a document event
-        #     reaching live JS -- if it did not, the tap vanished
-        #     (the rare remaining dead-controls report).
-        #     controlsNotification now ALSO stamps every command
-        #     with a sequence number + timestamp and queues it
-        #     natively; the web layer drains the queue on its
-        #     heartbeat and on resume (drainPendingCommands),
-        #     deduplicating by sequence against the fast event
-        #     path, so no tap is silently dropped and none applies
-        #     twice. The tap also wakes the WebView.
-        # (5) Cover art (2026-12-12): updateNotification clears
-        #     the cached cover bitmap when the new cover is empty,
-        #     so a song without artwork never inherits the previous
-        #     song's picture (the web layer now passes the file's
-        #     embedded artwork thumbnail -- see ArtworkPlugin).
-        # (6) Disconnect repair (2026-12-11): updateTrack also
-        #     re-initializes when the MEDIA SESSION is gone (not
-        #     only the notification object — a live notification
-        #     with a dead session shows frozen elapsed time and
-        #     dead controls, the user's report), and its
-        #     NullPointerException path now REJECTS instead of
-        #     resolving: resolving told the web layer the update
-        #     succeeded, so it never fell back to a create()
-        #     rebuild and the disconnected notification stayed on
-        #     screen forever. Rejecting triggers media-session.ts's
-        #     create() fallback + heartbeat recovery.
-        # The patch is anchored to exact strings in the pinned 6.1.0
-        # sources and fails the build loudly if an anchor is missing,
-        # so a silent no-op patch can never ship. Idempotent: a
-        # re-run detects the marker and skips.
+      - name: Install the native lyrics alignment plugin (Vosk)
+        # AI lyrics alignment (user request 2026-12-12): the AI
+        # NEVER writes lyrics — lyrics still come from LRCLIB. This
+        # plugin only LISTENS to the song on-device and returns
+        # timed words, which the web layer uses to re-time the
+        # downloaded lines. Models: Vosk small en-US 0.15 + Hindi
+        # 0.22 (Apache-2.0, toolkit and models), downloaded by the
+        # app itself on first Lyrics use from the owner's own
+        # GitHub repo (models/ folder, raw.githubusercontent.com) —
+        # never bundled, so the APK stays small and the packs can
+        # move via the remote config without an app update. Audio
+        # never leaves the phone. The step also adds the Vosk
+        # Android library to app/build.gradle and restricts native
+        # ABIs to ARM (Samsung phones), keeping the APK lean.
+        # Idempotent; runs on every build.
         run: |
           python3 - <<'PYEOF'
-          import sys
-          base = "node_modules/capacitor-music-controls-plugin/android/src/main/java/com/ingageco/capacitormusiccontrols"
-          infos_path = base + "/MusicControlsInfos.java"
-          controls_path = base + "/CapacitorMusicControls.java"
-          callback_path = base + "/MediaSessionCallback.java"
-          connection_path = base + "/MusicControlsServiceConnection.java"
-          notification_path = base + "/MusicControlsNotification.java"
-          killer_path = base + "/MusicControlsNotificationKiller.java"
-          MARKER = "VeloTone patch"
-          def patch(path, pairs):
-              with open(path, "r", encoding="utf-8") as f:
-                  src = f.read()
-              if MARKER in src:
-                  print(path + ": already patched, skipping")
-                  return
-              for old, new, count in pairs:
-                  found = src.count(old)
-                  if found != count:
-                      print("ERROR: anchor found " + str(found) + "x (expected " + str(count) + ") in " + path + ": " + old[:70])
-                      sys.exit(1)
-                  src = src.replace(old, new)
-              with open(path, "w", encoding="utf-8") as f:
-                  f.write(src)
-              print(path + ": patched")
-          patch(infos_path, [
-              ("public String notificationIcon;",
-               "public String notificationIcon;\n\tpublic int duration;\n\tpublic int elapsed;",
-               1),
-              ('this.notificationIcon = params.getString("notificationIcon");',
-               'this.notificationIcon = params.getString("notificationIcon");\n\t\t// VeloTone patch: the stock plugin never reads the duration/elapsed\n\t\t// options the web layer sends, so its media session can never show\n\t\t// progress. Parse them here (optInt, so create() can never start\n\t\t// rejecting if a caller omits them).\n\t\tthis.duration = params.optInt("duration", 0);\n\t\tthis.elapsed = params.optInt("elapsed", 0);',
-               1),
-          ])
-          patch(controls_path, [
-              ("private MusicControlsServiceConnection mConnection;",
-               "private MusicControlsServiceConnection mConnection;\n\t// VeloTone patch: last playback position (ms) reported by the web\n\t// layer, so the media session PlaybackState can carry a real\n\t// position instead of PLAYBACK_POSITION_UNKNOWN.\n\tprivate long lastKnownElapsedMs = 0;",
-               1),
-              ("final MusicControlsInfos infos = new MusicControlsInfos(options);",
-               "final MusicControlsInfos infos = new MusicControlsInfos(options);\n\t			// VeloTone patch: remember where this song starts.\n\t			this.lastKnownElapsedMs = infos.elapsed * 1000L;",
-               1),
-              ('metadataBuilder.putString(MediaMetadataCompat.METADATA_KEY_ALBUM, infos.album);',
-               'metadataBuilder.putString(MediaMetadataCompat.METADATA_KEY_ALBUM, infos.album);\n\n\t			// VeloTone patch: without METADATA_KEY_DURATION the system media\n\t			// notification has no total time and no seek bar.\n\t			if (infos.duration > 0) {\n\t			\tmetadataBuilder.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, infos.duration * 1000L);\n\t			}',
-               1),
-              ("playbackstateBuilder.setState(state, PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN, 1.0f);",
-               "playbackstateBuilder.setState(state, this.lastKnownElapsedMs, 1.0f); // VeloTone patch: real position",
-               1),
-              ("playbackstateBuilder.setState(state, PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN, 0);",
-               "playbackstateBuilder.setState(state, this.lastKnownElapsedMs, 0); // VeloTone patch: real position",
-               1),
-              ('final boolean isPlaying = params.getBoolean("isPlaying");\n\t\t\tthis.notification.updateIsPlaying(isPlaying);',
-               'final boolean isPlaying = params.getBoolean("isPlaying");\n\t\t\t// VeloTone patch: updateIsPlaying and updateElapsed both carry the\n\t\t\t// current position from the web layer; the stock updateElapsed\n\t\t\t// silently dropped it. Record it so setMediaPlaybackState (called\n\t\t\t// just below in both methods) publishes the real position — the\n\t\t\t// shade / lock-screen seek bar and elapsed time read it from there.\n\t\t\tfinal int elapsedArg = params.optInt("elapsed", -1);\n\t\t\tif (elapsedArg >= 0) {\n\t\t\t\tthis.lastKnownElapsedMs = elapsedArg * 1000L;\n\t\t\t}\n\t\t\tthis.notification.updateIsPlaying(isPlaying);',
-               2),
-              ('\t@PluginMethod()\n\tpublic void updateIsPlaying(PluginCall call) {',
-               '\t@PluginMethod()\n\tpublic void updateTrack(PluginCall call) {\n\t\t// VeloTone patch: in-place track change. The stock plugin\'s only way\n\t\t// to change songs is create(), which calls initialize() — tearing\n\t\t// down and rebuilding the media session, the broadcast receiver\n\t\t// and the notification — so the shade notification visibly\n\t\t// restarts (and its play state flips) on every track change.\n\t\t// updateTrack instead reuses the live notification and media\n\t\t// session: new title/artist/album/duration metadata, position\n\t\t// reset to the given elapsed, the same notification throughout.\n\t\tif (this.notification == null || this.mediaSessionCompat == null) {\n\t\t\t// VeloTone patch: the plugin instance lost its\n\t\t\t// notification object or media session (activity or\n\t\t\t// bridge recreation, OEM battery management)\n\t\t\t// while the shade notification outlived it, so its\n\t\t\t// buttons broadcast into nothing and the update calls\n\t\t\t// silently no-oped. Rebuild the whole layer\n\t\t\t// (receiver, media session, notification) instead of\n\t\t\t// leaving dead controls on screen.\n\t\t\tinitialize();\n\t\t}\n\t\ttry {\n\t\t\tJSObject options = call.getData();\n\t\t\tfinal MusicControlsInfos infos = new MusicControlsInfos(options);\n\t\t\tthis.lastKnownElapsedMs = infos.elapsed * 1000L;\n\t\t\tthis.notification.updateNotification(infos);\n\t\t\tfinal MediaMetadataCompat.Builder metadataBuilder = new MediaMetadataCompat.Builder();\n\t\t\tmetadataBuilder.putString(MediaMetadataCompat.METADATA_KEY_TITLE, infos.track);\n\t\t\tmetadataBuilder.putString(MediaMetadataCompat.METADATA_KEY_ARTIST, infos.artist);\n\t\t\tmetadataBuilder.putString(MediaMetadataCompat.METADATA_KEY_ALBUM, infos.album);\n\t\t\tif (infos.duration > 0) {\n\t\t\t\tmetadataBuilder.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, infos.duration * 1000L);\n\t\t\t}\n\t\t\tthis.mediaSessionCompat.setMetadata(metadataBuilder.build());\n\t\t\tif (infos.isPlaying)\n\t\t\t\tsetMediaPlaybackState(PlaybackStateCompat.STATE_PLAYING);\n\t\t\telse\n\t\t\t\tsetMediaPlaybackState(PlaybackStateCompat.STATE_PAUSED);\n\t\t\tcall.resolve();\n\t\t} catch(JSONException e) {\n\t\t\tcall.reject("error updateTrack: "+e.toString());\n\t\t} catch (NullPointerException e) {\n\t\t\te.printStackTrace();\n\t\t\t// VeloTone patch: REJECT, never resolve. Resolving here\n\t\t\t// told the web layer the update succeeded while the\n\t\t\t// notification was disconnected, so it never rebuilt\n\t\t\t// it. Rejecting triggers its create() fallback.\n\t\t\tcall.reject("error updateTrack: "+e.toString());\n\t\t}\n\t}\n\n\t@PluginMethod()\n\tpublic void updateIsPlaying(PluginCall call) {',
-               1),
-              ("PlaybackStateCompat.ACTION_PAUSE | PlaybackStateCompat.ACTION_SKIP_TO_NEXT",
-               "PlaybackStateCompat.ACTION_PAUSE | PlaybackStateCompat.ACTION_SEEK_TO | PlaybackStateCompat.ACTION_SKIP_TO_NEXT",
-               1),
-              ("private MusicControlsServiceConnection mConnection;",
-               "private MusicControlsServiceConnection mConnection;\n\t// VeloTone patch: native command queue. Every shade/lock-screen\n\t// command is stamped with a sequence number and timestamp and\n\t// queued here as well as fired at JS, so a tap that arrives\n\t// while the WebView is paused/throttled/recreating is drained\n\t// and applied by the web layer instead of vanishing. Static:\n\t// it must survive plugin/activity recreation within the process.\n\tprivate static final java.util.concurrent.ConcurrentLinkedQueue<JSObject> pendingCommands = new java.util.concurrent.ConcurrentLinkedQueue<JSObject>();\n\tprivate static final java.util.concurrent.atomic.AtomicLong commandSeq = new java.util.concurrent.atomic.AtomicLong(0);",
-               1),
-              ('\tpublic void controlsNotification(JSObject ret){\n\n\t\tLog.i(TAG, "controlsNotification fired "  + ret.getString("message"));\n\t\t// notifyListeners("controlsNotification", ret);\n\t\tthis.bridge.triggerJSEvent("controlsNotification", "document", ret.toString());\n\n  }',
-               '\tpublic void controlsNotification(JSObject ret){\n\n\t\tLog.i(TAG, "controlsNotification fired "  + ret.getString("message"));\n\t\t// VeloTone patch (2026-12-12): while the native takeover\n\t\t// engine owns playback (Recents swipe survived), shade\n\t\t// commands execute natively at once and are NOT queued\n\t\t// for JS -- queueing them would double-apply on reopen\n\t\t// (a pause tap pausing again after the user pressed\n\t\t// play). Reflection: the engine lives in the app module,\n\t\t// this plugin module cannot depend on it at compile time.\n\t\ttry {\n\t\t\tif (velotoneEngineActive() && velotoneEngineShade(ret.getString("message"), ret.optLong("seekPosition", 0))) {\n\t\t\t\treturn;\n\t\t\t}\n\t\t} catch (Exception ignored) {}\n\t\t// VeloTone patch: stamp + queue every command BEFORE the\n\t\t// fast JS event, so the web layer can drain and apply any\n\t\t// tap the event missed (paused/throttled/recreated\n\t\t// WebView) and deduplicate by sequence number. Destroy is\n\t\t// handled natively and never queued.\n\t\ttry {\n\t\t\tlong seq = commandSeq.incrementAndGet();\n\t\t\tret.put("seq", seq);\n\t\t\tret.put("atMs", System.currentTimeMillis());\n\t\t\tif (!"music-controls-destroy".equals(ret.getString("message"))) {\n\t\t\t\tpendingCommands.add(new JSObject(ret.toString()));\n\t\t\t\twhile (pendingCommands.size() > 50) {\n\t\t\t\t\tpendingCommands.poll();\n\t\t\t\t}\n\t\t\t}\n\t\t} catch (Exception ignored) {\n\t\t\t// Queueing must never break the fast path below.\n\t\t}\n\t\t// notifyListeners("controlsNotification", ret);\n\t\ttry {\n\t\t\t// Wake the WebView so a throttled page processes the\n\t\t\t// tap now instead of whenever it next thaws.\n\t\t\tif (this.bridge != null && this.bridge.getWebView() != null) {\n\t\t\t\tthis.bridge.getWebView().post(new Runnable() {\n\t\t\t\t\t@Override\n\t\t\t\t\tpublic void run() {\n\t\t\t\t\t\ttry {\n\t\t\t\t\t\t\tbridge.getWebView().dispatchWindowVisibilityChanged(android.view.View.VISIBLE);\n\t\t\t\t\t\t} catch (Exception ignored) {}\n\t\t\t\t\t}\n\t\t\t\t});\n\t\t\t}\n\t\t\tthis.bridge.triggerJSEvent("controlsNotification", "document", ret.toString());\n\t\t} catch (Exception ignored) {\n\t\t\t// Bridge gone (task removed / activity recreated): the\n\t\t\t// queued command above is drained when JS returns.\n\t\t}\n\n  }\n\n\t@PluginMethod()\n\tpublic void drainPendingCommands(PluginCall call) {\n\t\t// VeloTone patch: hand the web layer every queued command\n\t\t// (and clear the queue). Called on the web heartbeat and\n\t\t// on resume; sequence numbers deduplicate against the\n\t\t// fast document-event path.\n\t\tJSONArray commands = new JSONArray();\n\t\tJSObject next;\n\t\twhile ((next = pendingCommands.poll()) != null) {\n\t\t\tcommands.put(next);\n\t\t}\n\t\tJSObject ret = new JSObject();\n\t\tret.put("commands", commands);\n\t\tcall.resolve(ret);\n\t}',
-               1),
-              ("PlaybackStateCompat.ACTION_PLAY | PlaybackStateCompat.ACTION_SKIP_TO_NEXT",
-               "PlaybackStateCompat.ACTION_PLAY | PlaybackStateCompat.ACTION_SEEK_TO | PlaybackStateCompat.ACTION_SKIP_TO_NEXT",
-               1),
-              ("private MusicControlsServiceConnection mConnection;",
-               'private MusicControlsServiceConnection mConnection;\n\t// VeloTone patch: native takeover engine bridges (reflection:\n\t// the engine is app-module code, unreachable at compile time\n\t// from this plugin module). All fail soft to stock behaviour.\n\tprivate boolean velotoneEngineActive() {\n\t\ttry {\n\t\t\tClass<?> engine = Class.forName("com.velotone.offlineapp.PlaybackEngine");\n\t\t\treturn Boolean.TRUE.equals(engine.getMethod("isActive").invoke(null));\n\t\t} catch (Exception ignored) { return false; }\n\t}\n\tprivate boolean velotoneEngineShade(String message, long seekMs) {\n\t\ttry {\n\t\t\tClass<?> engine = Class.forName("com.velotone.offlineapp.PlaybackEngine");\n\t\t\tObject result = engine.getMethod("handleShadeCommand", android.content.Context.class, String.class, long.class).invoke(null, getActivity().getApplicationContext(), message, seekMs);\n\t\t\treturn Boolean.TRUE.equals(result);\n\t\t} catch (Exception ignored) { return false; }\n\t}\n\tprivate boolean velotoneEngineTakeover() {\n\t\ttry {\n\t\t\tClass<?> engine = Class.forName("com.velotone.offlineapp.PlaybackEngine");\n\t\t\tObject result = engine.getMethod("ensureTakeover", android.content.Context.class).invoke(null, getActivity().getApplicationContext());\n\t\t\treturn Boolean.TRUE.equals(result);\n\t\t} catch (Exception ignored) { return false; }\n\t}',
-               1),
-              ('\tprotected void handleOnDestroy() {\n\n\t\tfinal Activity activity = getActivity();\n\t\tfinal Context context = activity.getApplicationContext();\n\n\t\tthis.destroyPlayerNotification();\n\t\tthis.stopMessageReceiver(context);\n\t\tthis.unregisterMediaButtonEvent();\n\t\tthis.stopServiceConnection(activity);\n\n\t}',
-               '\tprotected void handleOnDestroy() {\n\n\t\tfinal Activity activity = getActivity();\n\t\tfinal Context context = activity.getApplicationContext();\n\n\t\t// VeloTone patch (2026-12-12): activity destruction (the\n\t\t// Recents swipe) used to destroy the notification, the\n\t\t// receiver, the session and the foreground service here\n\t\t// -- half of why music stopped and controls vanished.\n\t\t// When the native takeover engine can continue playback\n\t\t// from the mirrored state, it owns the notification\n\t\t// (same id, re-posted in place), the session and the\n\t\t// controls from this moment: release only this plugin\n\t\t// instance session/receiver and keep the notification\n\t\t// and foreground service alive. With nothing mirrored,\n\t\t// stock cleanup runs exactly as before.\n\t\tif (velotoneEngineTakeover()) {\n\t\t\tthis.stopMessageReceiver(context);\n\t\t\tthis.unregisterMediaButtonEvent();\n\t\t\treturn;\n\t\t}\n\t\tthis.destroyPlayerNotification();\n\t\tthis.stopMessageReceiver(context);\n\t\tthis.unregisterMediaButtonEvent();\n\t\tthis.stopServiceConnection(activity);\n\n\t}',
-               1),
-          ])
-          patch(callback_path, [
-              ('  @Override\n  public void onPlayFromMediaId(String mediaId, Bundle extras) {',
-               '  @Override\n  public void onSeekTo(long pos) {\n    super.onSeekTo(pos);\n\n    // VeloTone patch: the stock callback has no onSeekTo, so\n    // dragging the progress line in the system media\n    // notification did nothing (and without ACTION_SEEK_TO in\n    // the PlaybackState the system does not even offer the\n    // drag). Forward the target position, in milliseconds,\n    // to the web layer on the same controlsNotification\n    // channel as the buttons; media-session.ts seeks to it.\n    JSObject ret = new JSObject();\n    ret.put("message", "music-controls-seek-to");\n    ret.put("seekPosition", pos);\n    this.musicControls.controlsNotification(ret);\n  }\n\n  @Override\n  public void onPlayFromMediaId(String mediaId, Bundle extras) {',
-               1),
-          ])
-          patch(connection_path, [
-              ('        if (isPlaying) {\n            this.service.setForeground(notification, this.activity);\n        } else {\n            this.service.clearForeground();\n        }',
-               '        // VeloTone patch: never DETACH the notification from the\n        // foreground service. The stock code calls\n        // clearForeground() (STOP_FOREGROUND_DETACH) whenever\n        // playback pauses, leaving the notification posted but\n        // unowned: when Android later kills the process, a\n        // detached notification is not removed with it, so it\n        // stays in the shade forever with buttons whose\n        // PendingIntents reach a receiver that no longer exists\n        // -- the orphaned zombie from the user video. Keeping it\n        // attached for its whole life means the system removes\n        // it the moment the service or process dies, and while\n        // the process lives its buttons keep working.\n        if (notification == null) {\n            this.service.stopForeground(true);\n        } else {\n            this.service.setForeground(notification, this.activity);\n        }',
-               1),
-          ])
-          patch(notification_path, [
-              ('\t\t} else {\n\t\t\tbuilder.setOngoing(true);\n\t\t}',
-               '\t\t} else {\n\t\t\tbuilder.setOngoing(true);\n\t\t}\n\t\t// VeloTone patch: report notification dismissal to the\n\t\t// native engine lifecycle (paused + dismissed ends the\n\t\t// services, no zombie; dismissed + task removed shuts\n\t\t// down completely; dismissal while playing re-posts).\n\t\tIntent velotoneDismiss = new Intent();\n\t\tvelotoneDismiss.setClassName(context, "com.velotone.offlineapp.PlaybackReceiver");\n\t\tvelotoneDismiss.setAction("com.velotone.playback.DISMISSED");\n\t\tbuilder.setDeleteIntent(PendingIntent.getBroadcast(context, 7830, velotoneDismiss, Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? PendingIntent.FLAG_IMMUTABLE : 0));',
-               1),
-              ('\t\t// Check if the cover has changed\n\t\tif (!newInfos.cover.isEmpty() && (this.infos == null || !newInfos.cover.equals(this.infos.cover))){\n\t\t\tthis.getBitmapCover(newInfos.cover);\n\t\t}',
-               '\t\t// Check if the cover has changed\n\t\tif (!newInfos.cover.isEmpty() && (this.infos == null || !newInfos.cover.equals(this.infos.cover))){\n\t\t\tthis.getBitmapCover(newInfos.cover);\n\t\t}\n\t\t// VeloTone patch: a song without artwork must not inherit\n\t\t// the previous song\'s cover bitmap.\n\t\tif (newInfos.cover.isEmpty()) {\n\t\t\tthis.bitmapCover = null;\n\t\t}',
-               1),
-          ])
-          patch(killer_path, [
-              ('\tpublic void onCreate() {\n\t\tLog.i(TAG, "onCreate");\n\n\t\t// this.startForeground();\n\n\t\tmNM = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);\n\t\tmNM.cancel(NOTIFICATION_ID);\n\t}',
-               '\tpublic void onCreate() {\n\t\tLog.i(TAG, "onCreate");\n\n\t\t// VeloTone patch: never cancel the media notification\n\t\t// on service (re)creation -- the stock cancel here is\n\t\t// one of the disappear-then-reappear mechanisms. The\n\t\t// native engine re-posts the same id with the correct\n\t\t// state on restart (onStartCommand below).\n\t\tmNM = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);\n\t}',
-               1),
-              ('\tpublic void onDestroy() {\n\t\tLog.i(TAG, "onDestroy");\n\n\t\tmNM = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);\n\t\tmNM.cancel(NOTIFICATION_ID);\n\t\tthis.isRunning = false;\n\t}',
-               '\tpublic void onDestroy() {\n\t\tLog.i(TAG, "onDestroy");\n\n\t\t// VeloTone patch: while the native engine owns\n\t\t// playback, its notification must survive this service\n\t\t// instance; the sticky restart re-attaches it at once.\n\t\tmNM = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);\n\t\tif (!velotoneEngineActive()) {\n\t\t\tmNM.cancel(NOTIFICATION_ID);\n\t\t}\n\t\tthis.isRunning = false;\n\t}',
-               1),
-              ('\tpublic int onStartCommand(Intent intent, int flags, int startId) {\n\t\tLog.i(TAG, "onStartCommand");\n\n\t\treturn Service.START_STICKY;\n\t}',
-               '\tpublic int onStartCommand(Intent intent, int flags, int startId) {\n\t\tLog.i(TAG, "onStartCommand");\n\n\t\t// VeloTone patch: a sticky restart re-attaches the\n\t\t// engine notification to this service instance\n\t\t// immediately (startForeground, correct state), so the\n\t\t// shade never shows a gap. Guarded inside the engine:\n\t\t// no takeover while the web player is alive.\n\t\tvelotoneEngineCall("onServiceRestart");\n\t\treturn Service.START_STICKY;\n\t}',
-               1),
-              ('\tpublic void onTaskRemoved(Intent intent) {\n\t\tLog.i(TAG, "onTaskRemoved");\n\n\t\tmNM = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);\n\t\tmNM.cancel(NOTIFICATION_ID);\n\t}',
-               '\tpublic void onTaskRemoved(Intent intent) {\n\t\tLog.i(TAG, "onTaskRemoved");\n\n\t\t// VeloTone patch (2026-12-12): hand the swipe to the\n\t\t// native engine lifecycle instead of cancelling the\n\t\t// notification (stock) or doing nothing (previous\n\t\t// round -- the activity/WebView still died and took\n\t\t// the music with it). Playing or paused-with-\n\t\t// notification: takeover keeps music + controls alive\n\t\t// in this foreground service. Nothing kept: complete\n\t\t// shutdown, no background process holding RAM.\n\t\tvelotoneEngineCall("onTaskRemoved");\n\t}',
-               1),
-              ('\tpublic void setForeground(Notification notification, Activity activity) {',
-               '\t// VeloTone patch: native takeover engine bridges\n\t// (reflection, fail-soft -- see CapacitorMusicControls).\n\tprivate boolean velotoneEngineActive() {\n\t\ttry {\n\t\t\tClass<?> engine = Class.forName("com.velotone.offlineapp.PlaybackEngine");\n\t\t\treturn Boolean.TRUE.equals(engine.getMethod("isActive").invoke(null));\n\t\t} catch (Exception ignored) { return false; }\n\t}\n\tprivate void velotoneEngineCall(String method) {\n\t\ttry {\n\t\t\tClass<?> engine = Class.forName("com.velotone.offlineapp.PlaybackEngine");\n\t\t\tengine.getMethod(method, android.app.Service.class).invoke(null, this);\n\t\t} catch (Exception ignored) {}\n\t}\n\n\tpublic void setForeground(Notification notification, Activity activity) {',
-               1),
-              ('\t\tthis.startForeground(this.NOTIFICATION_ID, notification);',
-               '\t\t// VeloTone patch: declare the mediaPlayback foreground\n\t\t// type explicitly (Android 14 enforcement) with a plain\n\t\t// fallback, so the service is unambiguously foreground\n\t\t// at swipe time.\n\t\ttry {\n\t\t\tif (android.os.Build.VERSION.SDK_INT >= 29) {\n\t\t\t\tthis.startForeground(this.NOTIFICATION_ID, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);\n\t\t\t} else {\n\t\t\t\tthis.startForeground(this.NOTIFICATION_ID, notification);\n\t\t\t}\n\t\t} catch (Exception ignored) {\n\t\t\tthis.startForeground(this.NOTIFICATION_ID, notification);\n\t\t}',
-               1),
-          ])
-          print("capacitor-music-controls-plugin progress patch applied")
-          PYEOF
+          import os, sys
+          pkg_dir = "android/app/src/main/java/com/velotone/offlineapp"
+          os.makedirs(pkg_dir, exist_ok=True)
+          plugin_source = r'''package com.velotone.offlineapp;
 
-      - name: Harden the background-mode plugin so playback survives memory pressure
-        # The pinned bp-capacitor-background-mode 2.0.10 is the layer
-        # that holds a partial wake lock and a second foreground
-        # service while music plays — but its own code quietly
-        # disables that protection for most users: BackgroundMode.
-        # onStop() and enable() start the service ONLY when the app
-        # is already exempt from battery optimization, so a user who
-        # never granted the exemption got no service and no wake lock
-        # at all; and BackgroundModeService.onStartCommand returns
-        # START_NOT_STICKY, so when Android killed the process under
-        # memory pressure the service stayed dead. This step patches
-        # the two installed plugin sources in node_modules before
-        # Gradle compiles them: both exemption gates are removed (the
-        # service runs whenever background mode is enabled, i.e.
-        # while music plays — the exemption remains available as an
-        # additional protection via Settings) and the service becomes
-        # START_STICKY so Android restarts it after a kill. Anchored
-        # to exact strings in the pinned 2.0.10 sources; fails the
-        # build loudly if an anchor is missing. Idempotent.
-        run: |
-          python3 - <<'PYEOF'
-          import sys
-          base = "node_modules/bp-capacitor-background-mode/android/src/main/java/ar/com/anura/plugins/backgroundmode"
-          service_path = base + "/BackgroundModeService.java"
-          mode_path = base + "/BackgroundMode.java"
-          MARKER = "VeloTone patch"
-          def patch(path, pairs):
-              with open(path, "r", encoding="utf-8") as f:
-                  src = f.read()
-              if MARKER in src:
-                  print(path + ": already patched, skipping")
-                  return
-              for old, new, count in pairs:
-                  found = src.count(old)
-                  if found != count:
-                      print("ERROR: anchor found " + str(found) + "x (expected " + str(count) + ") in " + path + ": " + old[:70])
-                      sys.exit(1)
-                  src = src.replace(old, new)
-              with open(path, "w", encoding="utf-8") as f:
-                  f.write(src)
-              print(path + ": patched")
-          patch(service_path, [
-              ("return START_NOT_STICKY;",
-               "return START_STICKY; // VeloTone patch: if the system kills this service under memory pressure, Android restarts it instead of leaving background playback dead.",
-               1),
-          ])
-          patch(mode_path, [
-              ("if (!isEnabled() || !isIgnoringBatteryOptimizations()) {",
-               "if (!isEnabled()) { // VeloTone patch: the stock plugin starts its keep-alive foreground service only when the app is ALREADY exempt from battery optimization, so for most users it never ran at all. The service (foreground priority plus wake lock) must run whenever background mode is enabled; the exemption remains a separate extra protection the user can grant in Settings.",
-               1),
-              ("if (mInBackground  && isIgnoringBatteryOptimizations()) {",
-               "if (mInBackground) { // VeloTone patch: the same exemption gate inside enable() -- start the service whenever the app is backgrounded while background mode is enabled.",
-               1),
-              ('    public void onDestroy() {\n        stopService();\n        android.os.Process.killProcess(android.os.Process.myPid());\n    }',
-               '    public void onDestroy() {\n        // VeloTone patch (2026-12-12): the stock body stopped\n        // the service and KILLED THE WHOLE PROCESS on activity\n        // destruction -- with the music-controls destroy path,\n        // half of why a Recents swipe stopped the music and\n        // vanished the notification. While playback state is\n        // mirrored / the native takeover engine is live, the\n        // process and services must survive the activity. With\n        // nothing kept (not playing, notification dismissed or\n        // never present), stock shutdown runs: complete stop,\n        // no background process holding RAM.\n        boolean velotoneKeepAlive = false;\n        try {\n            Class<?> engine = Class.forName("com.velotone.offlineapp.PlaybackEngine");\n            velotoneKeepAlive = Boolean.TRUE.equals(engine.getMethod("hasMirrorOrActive").invoke(null));\n        } catch (Exception ignored) {}\n        if (velotoneKeepAlive) {\n            return;\n        }\n        stopService();\n        android.os.Process.killProcess(android.os.Process.myPid());\n    }',
-               1),
-          ])
-          print("bp-capacitor-background-mode background-hardening patch applied")
+          import android.media.MediaCodec;
+          import android.media.MediaExtractor;
+          import android.media.MediaFormat;
+          import android.net.Uri;
+          import com.getcapacitor.JSArray;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.ByteBuffer;
+          import java.nio.ByteOrder;
+          import java.security.MessageDigest;
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipInputStream;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import org.vosk.Model;
+          import org.vosk.Recognizer;
+
+          /**
+           * On-device lyrics alignment (Vosk). Three jobs, all on a
+           * single background thread, all cancellable:
+           *   downloadModels — fetch the language packs from the
+           *     owner's GitHub (resumable .part files, SHA-256
+           *     verified when a pin is supplied, zip-slip guarded),
+           *     reporting combined progress events.
+           *   align — decode the song's own file to 16 kHz mono PCM
+           *     with MediaExtractor/MediaCodec and run grammar-
+           *     constrained recognition (the grammar is the
+           *     downloaded lyrics' own vocabulary, so the recognizer
+           *     can only hear words that are in the lyrics). Returns
+           *     timed words; the web layer aligns lines and decides
+           *     confidence. Audio never leaves the phone.
+           *   cancelWork / releaseModels — the zero-pressure
+           *     guarantee: closing lyrics or hiding the app cancels
+           *     work and frees the models from RAM. Results are
+           *     atomic, so a cancelled run can never corrupt lyrics;
+           *     it simply retries on a later open.
+           */
+          @CapacitorPlugin(name = "Alignment")
+          public class AlignmentPlugin extends Plugin {
+
+              private final ExecutorService executor = Executors.newSingleThreadExecutor();
+              private final Map<String, Model> models = new HashMap<String, Model>();
+              private volatile boolean cancelRequested = false;
+
+              private File modelsRoot() {
+                  return new File(getContext().getFilesDir(), "alignment-models");
+              }
+
+              private boolean isInstalled(String language) {
+                  File dir = new File(modelsRoot(), language);
+                  return new File(dir, "installed.json").exists()
+                          && new File(dir, "am").exists();
+              }
+
+              @PluginMethod
+              public void getModelState(PluginCall call) {
+                  JSObject out = new JSObject();
+                  out.put("en", isInstalled("en"));
+                  out.put("hi", isInstalled("hi"));
+                  call.resolve(out);
+              }
+
+              @PluginMethod
+              public void downloadModels(PluginCall call) {
+                  final JSArray packs = call.getArray("packs", new JSArray());
+                  cancelRequested = false;
+                  executor.execute(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              long total = 0;
+                              for (int i = 0; i < packs.length(); i++) {
+                                  JSONObject pack = packs.getJSONObject(i);
+                                  total += pack.optLong("bytes", 0);
+                              }
+                              long done = 0;
+                              int lastPercent = -1;
+                              for (int i = 0; i < packs.length(); i++) {
+                                  JSONObject pack = packs.getJSONObject(i);
+                                  String language = pack.optString("language", "");
+                                  long bytes = pack.optLong("bytes", 0);
+                                  if (language.length() == 0 || isInstalled(language)) {
+                                      done += bytes;
+                                      continue;
+                                  }
+                                  long got = downloadPack(
+                                          language,
+                                          pack.optString("url", ""),
+                                          pack.optString("sha256", ""),
+                                          done, total);
+                                  if (got < 0) {
+                                      // Cancelled: partial .part stays
+                                      // on disk and resumes next time.
+                                      JSObject out = new JSObject();
+                                      out.put("en", isInstalled("en"));
+                                      out.put("hi", isInstalled("hi"));
+                                      call.resolve(out);
+                                      return;
+                                  }
+                                  done += bytes;
+                                  int percent = total > 0
+                                          ? (int) (done * 100 / total) : 100;
+                                  if (percent != lastPercent) {
+                                      lastPercent = percent;
+                                      emitProgress(percent);
+                                  }
+                              }
+                              JSObject out = new JSObject();
+                              out.put("en", isInstalled("en"));
+                              out.put("hi", isInstalled("hi"));
+                              call.resolve(out);
+                          } catch (Exception ex) {
+                              call.reject("Model download failed: " + ex.getMessage());
+                          }
+                      }
+                  });
+              }
+
+              private void emitProgress(int percent) {
+                  try {
+                      JSObject data = new JSObject();
+                      data.put("percent", percent);
+                      notifyListeners("alignmentProgress", data);
+                  } catch (Exception ignored) {}
+              }
+
+              /** Downloads one pack zip with resume; returns bytes
+               *  fetched, or -1 when cancelled. Throws on failure. */
+              private long downloadPack(String language, String urlString,
+                      String sha256, final long doneBase, final long totalBytes)
+                      throws Exception {
+                  if (urlString.length() == 0) throw new Exception("empty model URL");
+                  File root = modelsRoot();
+                  if (!root.exists()) root.mkdirs();
+                  File part = new File(root, language + ".zip.part");
+                  long existing = part.exists() ? part.length() : 0;
+                  HttpURLConnection conn = (HttpURLConnection) new URL(urlString).openConnection();
+                  conn.setConnectTimeout(30000);
+                  conn.setReadTimeout(60000);
+                  conn.setInstanceFollowRedirects(true);
+                  if (existing > 0) {
+                      conn.setRequestProperty("Range", "bytes=" + existing + "-");
+                  }
+                  int code = conn.getResponseCode();
+                  boolean append = existing > 0 && code == 206;
+                  if (!append && code != 200) {
+                      throw new Exception("model HTTP " + code);
+                  }
+                  long fetched = append ? existing : 0;
+                  InputStream in = conn.getInputStream();
+                  FileOutputStream out = new FileOutputStream(part, append);
+                  byte[] buffer = new byte[65536];
+                  int n;
+                  long lastEmit = 0;
+                  while ((n = in.read(buffer)) >= 0) {
+                      if (cancelRequested) {
+                          out.close();
+                          in.close();
+                          conn.disconnect();
+                          return -1;
+                      }
+                      out.write(buffer, 0, n);
+                      fetched += n;
+                      if (totalBytes > 0 && fetched - lastEmit > 262144) {
+                          lastEmit = fetched;
+                          emitProgress((int) ((doneBase + fetched) * 100 / totalBytes));
+                      }
+                  }
+                  out.close();
+                  in.close();
+                  conn.disconnect();
+                  if (sha256 != null && sha256.length() == 64) {
+                      String actual = sha256Hex(part);
+                      if (!sha256.equalsIgnoreCase(actual)) {
+                          part.delete();
+                          throw new Exception("model checksum mismatch");
+                      }
+                  }
+                  unzipPack(part, language);
+                  part.delete();
+                  return fetched;
+              }
+
+              private String sha256Hex(File file) throws Exception {
+                  MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                  InputStream in = new FileInputStream(file);
+                  byte[] buffer = new byte[65536];
+                  int n;
+                  while ((n = in.read(buffer)) >= 0) digest.update(buffer, 0, n);
+                  in.close();
+                  byte[] hash = digest.digest();
+                  StringBuilder sb = new StringBuilder();
+                  for (byte b : hash) sb.append(String.format("%02x", b));
+                  return sb.toString();
+              }
+
+              /** Unzips a pack into modelsRoot/<language>, stripping
+               *  the zip's single top-level folder and refusing any
+               *  entry that would escape the target directory. */
+              private void unzipPack(File zip, String language) throws Exception {
+                  File target = new File(modelsRoot(), language + ".tmp");
+                  deleteTree(target);
+                  target.mkdirs();
+                  String targetPath = target.getCanonicalPath();
+                  ZipInputStream zin = new ZipInputStream(new FileInputStream(zip));
+                  ZipEntry entry;
+                  byte[] buffer = new byte[65536];
+                  while ((entry = zin.getNextEntry()) != null) {
+                      if (cancelRequested) {
+                          zin.close();
+                          throw new Exception("cancelled");
+                      }
+                      String name = entry.getName();
+                      int slash = name.indexOf('/');
+                      String relative = slash >= 0 ? name.substring(slash + 1) : name;
+                      if (relative.length() == 0) continue;
+                      File dest = new File(target, relative);
+                      if (!dest.getCanonicalPath().startsWith(targetPath)) {
+                          zin.close();
+                          throw new Exception("unsafe zip entry");
+                      }
+                      if (entry.isDirectory()) {
+                          dest.mkdirs();
+                          continue;
+                      }
+                      File parent = dest.getParentFile();
+                      if (parent != null) parent.mkdirs();
+                      FileOutputStream out = new FileOutputStream(dest);
+                      int n;
+                      while ((n = zin.read(buffer)) >= 0) out.write(buffer, 0, n);
+                      out.close();
+                  }
+                  zin.close();
+                  File marker = new File(target, "installed.json");
+                  FileOutputStream markerOut = new FileOutputStream(marker);
+                  markerOut.write("{}".getBytes("UTF-8"));
+                  markerOut.close();
+                  File dest = new File(modelsRoot(), language);
+                  deleteTree(dest);
+                  if (!target.renameTo(dest)) {
+                      throw new Exception("model install failed");
+                  }
+              }
+
+              private void deleteTree(File file) {
+                  if (file == null || !file.exists()) return;
+                  if (file.isDirectory()) {
+                      File[] children = file.listFiles();
+                      if (children != null) {
+                          for (File child : children) deleteTree(child);
+                      }
+                  }
+                  file.delete();
+              }
+
+              private Model getModel(String language) throws Exception {
+                  synchronized (models) {
+                      Model model = models.get(language);
+                      if (model != null) return model;
+                      File dir = new File(modelsRoot(), language);
+                      if (!isInstalled(language)) {
+                          throw new Exception("model not installed: " + language);
+                      }
+                      // Loading the binding class loads libvosk.so.
+                      try { Class.forName("org.vosk.LibVosk"); } catch (Throwable ignored) {}
+                      model = new Model(dir.getAbsolutePath());
+                      models.put(language, model);
+                      return model;
+                  }
+              }
+
+              @PluginMethod
+              public void releaseModels(PluginCall call) {
+                  synchronized (models) {
+                      for (Model model : models.values()) {
+                          try { model.close(); } catch (Exception ignored) {}
+                      }
+                      models.clear();
+                  }
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void cancelWork(PluginCall call) {
+                  cancelRequested = true;
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void align(PluginCall call) {
+                  final String ref = call.getString("ref", "");
+                  final String language = call.getString("language", "en");
+                  final JSArray grammar = call.getArray("grammar", null);
+                  cancelRequested = false;
+                  executor.execute(new Runnable() {
+                      @Override
+                      public void run() {
+                          Recognizer recognizer = null;
+                          try {
+                              Model model = getModel(language);
+                              List<String> words = new ArrayList<String>();
+                              if (grammar != null && grammar.length() > 0) {
+                                  JSONArray list = new JSONArray();
+                                  for (int i = 0; i < grammar.length(); i++) {
+                                      words.add(grammar.getString(i));
+                                  }
+                                  for (String word : words) list.put(word);
+                                  list.put("[unk]");
+                                  recognizer = new Recognizer(model, 16000.0f, list.toString());
+                              } else {
+                                  recognizer = new Recognizer(model, 16000.0f);
+                              }
+                              recognizer.setWords(true);
+                              JSONArray heard = recognizeFile(ref, recognizer);
+                              JSObject out = new JSObject();
+                              out.put("words", heard);
+                              out.put("mode", grammar != null && grammar.length() > 0
+                                      ? "grammar" : "free");
+                              call.resolve(out);
+                          } catch (Exception ex) {
+                              call.reject("Alignment failed: " + ex.getMessage());
+                          } finally {
+                              if (recognizer != null) {
+                                  try { recognizer.close(); } catch (Exception ignored) {}
+                              }
+                          }
+                      }
+                  });
+              }
+
+              /** Decodes the song file to 16 kHz mono PCM16 and feeds
+               *  the recognizer in half-second chunks. Returns the
+               *  heard words [{word,start,end,conf}]. */
+              private JSONArray recognizeFile(String ref, Recognizer recognizer)
+                      throws Exception {
+                  JSONArray heard = new JSONArray();
+                  MediaExtractor extractor = new MediaExtractor();
+                  try {
+                      if (ref.startsWith("content://")) {
+                          extractor.setDataSource(getContext(), Uri.parse(ref), null);
+                      } else if (ref.startsWith("file://")) {
+                          String path = Uri.parse(ref).getPath();
+                          extractor.setDataSource(path != null ? path : ref);
+                      } else {
+                          extractor.setDataSource(ref);
+                      }
+                  } catch (Exception ex) {
+                      extractor.release();
+                      throw ex;
+                  }
+                  int audioTrack = -1;
+                  MediaFormat format = null;
+                  for (int i = 0; i < extractor.getTrackCount(); i++) {
+                      MediaFormat candidate = extractor.getTrackFormat(i);
+                      String mime = candidate.getString(MediaFormat.KEY_MIME);
+                      if (mime != null && mime.startsWith("audio/")) {
+                          audioTrack = i;
+                          format = candidate;
+                          break;
+                      }
+                  }
+                  if (audioTrack < 0 || format == null) {
+                      extractor.release();
+                      throw new Exception("no audio track");
+                  }
+                  extractor.selectTrack(audioTrack);
+                  String mime = format.getString(MediaFormat.KEY_MIME);
+                  MediaCodec codec = MediaCodec.createDecoderByType(mime);
+                  codec.configure(format, null, null, 0);
+                  codec.start();
+                  int inRate = format.containsKey(MediaFormat.KEY_SAMPLE_RATE)
+                          ? format.getInteger(MediaFormat.KEY_SAMPLE_RATE) : 44100;
+                  int channels = format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)
+                          ? format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 2;
+                  MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                  boolean inputEos = false;
+                  boolean outputEos = false;
+                  // Streaming linear resampler state.
+                  double step = inRate / 16000.0;
+                  double nextOut = 0;
+                  List<Short> window = new ArrayList<Short>();
+                  int windowBase = 0;
+                  long totalIn = 0;
+                  ByteBuffer feed = ByteBuffer.allocate(16000);
+                  feed.order(ByteOrder.LITTLE_ENDIAN);
+                  long fedSamples = 0;
+                  long maxSamples = 16000L * 60L * 20L;
+                  while (!outputEos) {
+                      if (cancelRequested) {
+                          throw new Exception("cancelled");
+                      }
+                      if (!inputEos) {
+                          int inIndex = codec.dequeueInputBuffer(10000);
+                          if (inIndex >= 0) {
+                              ByteBuffer inBuf = codec.getInputBuffer(inIndex);
+                              int size = inBuf != null
+                                      ? extractor.readSampleData(inBuf, 0) : -1;
+                              if (size < 0) {
+                                  codec.queueInputBuffer(inIndex, 0, 0, 0,
+                                          MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                                  inputEos = true;
+                              } else {
+                                  codec.queueInputBuffer(inIndex, 0, size,
+                                          extractor.getSampleTime(), 0);
+                                  extractor.advance();
+                              }
+                          }
+                      }
+                      int outIndex = codec.dequeueOutputBuffer(info, 10000);
+                      if (outIndex >= 0) {
+                          ByteBuffer outBuf = codec.getOutputBuffer(outIndex);
+                          if (outBuf != null && info.size > 0) {
+                              outBuf.order(ByteOrder.LITTLE_ENDIAN);
+                              int frames = info.size / (2 * Math.max(1, channels));
+                              for (int f = 0; f < frames; f++) {
+                                  long sum = 0;
+                                  for (int c = 0; c < channels; c++) {
+                                      int pos = info.offset + (f * channels + c) * 2;
+                                      sum += outBuf.getShort(pos);
+                                  }
+                                  window.add((short) (sum / Math.max(1, channels)));
+                              }
+                              totalIn += frames;
+                              // Emit resampled samples.
+                              while (true) {
+                                  long idx = (long) Math.floor(nextOut);
+                                  if (idx + 1 >= totalIn) break;
+                                  int i0 = (int) (idx - windowBase);
+                                  double frac = nextOut - idx;
+                                  double value = window.get(i0) * (1 - frac)
+                                          + window.get(i0 + 1) * frac;
+                                  if (feed.remaining() < 2) {
+                                      feed.flip();
+                                      byte[] chunk = new byte[feed.remaining()];
+                                      feed.get(chunk);
+                                      if (recognizer.acceptWaveForm(chunk, chunk.length)) {
+                                          collectWords(heard, recognizer.getResult());
+                                      }
+                                      feed.clear();
+                                  }
+                                  feed.putShort((short) value);
+                                  fedSamples += 1;
+                                  nextOut += step;
+                                  if (fedSamples > maxSamples) break;
+                              }
+                              // Drop consumed input window.
+                              long consumed = (long) Math.floor(nextOut) - 1;
+                              int drop = (int) Math.max(0, consumed - windowBase);
+                              if (drop > 4096) {
+                                  window.subList(0, drop).clear();
+                                  windowBase += drop;
+                              }
+                          }
+                          codec.releaseOutputBuffer(outIndex, false);
+                          if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                                  || fedSamples > maxSamples) {
+                              outputEos = true;
+                          }
+                      } else if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                          MediaFormat outFormat = codec.getOutputFormat();
+                          if (outFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                              inRate = outFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                              step = inRate / 16000.0;
+                          }
+                          if (outFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                              channels = outFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                          }
+                      }
+                  }
+                  if (feed.position() > 0) {
+                      feed.flip();
+                      byte[] chunk = new byte[feed.remaining()];
+                      feed.get(chunk);
+                      if (recognizer.acceptWaveForm(chunk, chunk.length)) {
+                          collectWords(heard, recognizer.getResult());
+                      }
+                  }
+                  collectWords(heard, recognizer.getFinalResult());
+                  codec.stop();
+                  codec.release();
+                  extractor.release();
+                  return heard;
+              }
+
+              private void collectWords(JSONArray heard, String resultJson) {
+                  try {
+                      if (resultJson == null) return;
+                      JSONObject result = new JSONObject(resultJson);
+                      JSONArray words = result.optJSONArray("result");
+                      if (words == null) return;
+                      for (int i = 0; i < words.length(); i++) {
+                          JSONObject word = words.optJSONObject(i);
+                          if (word == null) continue;
+                          JSONObject out = new JSONObject();
+                          out.put("word", word.optString("word", ""));
+                          out.put("start", word.optDouble("start", 0));
+                          out.put("end", word.optDouble("end", 0));
+                          out.put("conf", word.optDouble("conf", 1));
+                          heard.put(out);
+                      }
+                  } catch (Exception ignored) {}
+              }
+          }
+
+          '''
+          with open(os.path.join(pkg_dir, "AlignmentPlugin.java"), "w", encoding="utf-8") as f:
+              f.write(plugin_source)
+          print("AlignmentPlugin.java written")
+          main_path = os.path.join(pkg_dir, "MainActivity.java")
+          with open(main_path, "r", encoding="utf-8") as f:
+              main_src = f.read()
+          if "AlignmentPlugin" in main_src:
+              print("AlignmentPlugin already registered in MainActivity.java")
+          elif "registerPlugin(PlaybackPlugin.class);" in main_src:
+              new_src = main_src.replace(
+                  "registerPlugin(PlaybackPlugin.class);",
+                  "registerPlugin(PlaybackPlugin.class);\n        registerPlugin(AlignmentPlugin.class);",
+                  1)
+              with open(main_path, "w", encoding="utf-8") as f:
+                  f.write(new_src)
+              print("AlignmentPlugin registered in MainActivity.java")
+          else:
+              print("ERROR: could not patch MainActivity.java to register AlignmentPlugin")
+              sys.exit(1)
+          gradle_path = "android/app/build.gradle"
+          with open(gradle_path, "r", encoding="utf-8") as f:
+              gradle = f.read()
+          changed = False
+          if "vosk-android" not in gradle:
+              anchor = "dependencies {"
+              if anchor not in gradle:
+                  print("ERROR: dependencies block not found in app/build.gradle")
+                  sys.exit(1)
+              gradle = gradle.replace(
+                  anchor,
+                  anchor + "\n    implementation 'com.alphacephei:vosk-android:0.3.75'",
+                  1)
+              changed = True
+              print("Vosk Android library added to app/build.gradle")
+          if "abiFilters" not in gradle:
+              anchor = "defaultConfig {"
+              if anchor not in gradle:
+                  print("ERROR: defaultConfig block not found in app/build.gradle")
+                  sys.exit(1)
+              gradle = gradle.replace(
+                  anchor,
+                  anchor + "\n        ndk {\n            abiFilters 'arm64-v8a', 'armeabi-v7a'\n        }",
+                  1)
+              changed = True
+              print("ARM abiFilters added to app/build.gradle")
+          if changed:
+              with open(gradle_path, "w", encoding="utf-8") as f:
+                  f.write(gradle)
           PYEOF
 
       - name: Inject the AdMob App ID, media permissions and background-playback permissions into AndroidManifest.xml
@@ -2941,17 +4009,39 @@ jobs:
           if 'xmlns:tools=' not in xml:
               xml = xml.replace('<manifest', '<manifest xmlns:tools="http://schemas.android.com/tools"', 1)
               print("tools namespace added to AndroidManifest.xml")
-          if 'MusicControlsNotificationKiller' not in xml:
+          # VeloTone's OWN media service (2026-12-12 rework): the
+          # single owner of the media session + notification. It is
+          # a MediaBrowserService so Android media RESUMPTION works:
+          # after the app fully closes, Samsung's Media output panel
+          # binds this service, reads the session, and its play tap
+          # reaches PlaybackEngine.onPlay, which resumes the last
+          # song from the natively persisted mirror — no "Something
+          # went wrong", no need to open the app first.
+          # exported=true is required for SystemUI/Android to bind
+          # it; stopWithTask=false keeps it (and the music) alive
+          # across a Recents swipe.
+          if 'com.velotone.offlineapp.PlaybackService' not in xml:
               services = (
-                  '        <service android:name="com.ingageco.capacitormusiccontrols.MusicControlsNotificationKiller"\n'
-                  '            android:stopWithTask="false" tools:replace="android:stopWithTask" />\n'
-                  '        <service android:name="ar.com.anura.plugins.backgroundmode.BackgroundModeService"\n'
-                  '            android:stopWithTask="false" tools:replace="android:stopWithTask" />\n'
+                  '        <service android:name="com.velotone.offlineapp.PlaybackService"\n'
+                  '            android:exported="true"\n'
+                  '            android:foregroundServiceType="mediaPlayback"\n'
+                  '            android:stopWithTask="false">\n'
+                  '            <intent-filter>\n'
+                  '                <action android:name="android.media.browse.MediaBrowserService" />\n'
+                  '                <action android:name="android.intent.action.MEDIA_BUTTON" />\n'
+                  '            </intent-filter>\n'
+                  '        </service>\n'
+                  '        <receiver android:name="com.velotone.offlineapp.MediaButtonReceiver"\n'
+                  '            android:exported="true">\n'
+                  '            <intent-filter android:priority="100">\n'
+                  '                <action android:name="android.intent.action.MEDIA_BUTTON" />\n'
+                  '            </intent-filter>\n'
+                  '        </receiver>\n'
               )
               xml = xml.replace("</application>", services + "    </application>", 1)
-              print("stopWithTask=false overrides injected into AndroidManifest.xml")
+              print("PlaybackService + MediaButtonReceiver injected into AndroidManifest.xml")
           else:
-              print("stopWithTask overrides already present in AndroidManifest.xml")
+              print("PlaybackService already present in AndroidManifest.xml")
           # The native takeover engine notification actions and
           # dismissal deleteIntent target PlaybackReceiver by
           # explicit component; declare it (not exported) so the
