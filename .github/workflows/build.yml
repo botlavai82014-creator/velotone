@@ -3615,7 +3615,6 @@ jobs:
                               }
                               long done = 0;
                               int lastPercent = -1;
-                      int sentWords = 0;
                               for (int i = 0; i < packs.length(); i++) {
                                   JSONObject pack = packs.getJSONObject(i);
                                   String language = pack.optString("language", "");
@@ -3994,6 +3993,7 @@ jobs:
                       long fedSamples = 0;
                       long maxSamples = 16000L * 60L * 20L;
                       int lastPercent = -1;
+                      int sentWords = 0;
                       long lastProgressMs = System.currentTimeMillis();
                       decodeLoop: while (!outputEos) {
                           if (isCancelled(gen)) {
