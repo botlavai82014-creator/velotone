@@ -3283,6 +3283,7 @@ jobs:
           import android.content.Context;
           import android.content.Intent;
           import android.os.Build;
+          import android.view.KeyEvent;
 
           /**
            * Manifest-declared media-button receiver (exported, as
@@ -3303,9 +3304,16 @@ jobs:
                   try {
                       Intent service = new Intent(context, PlaybackService.class);
                       service.setAction(Intent.ACTION_MEDIA_BUTTON);
-                      if (intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT) != null) {
-                          service.putExtra(Intent.EXTRA_KEY_EVENT,
-                                  intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT));
+                      // Typed KeyEvent variable: passing the raw
+                      // generic getParcelableExtra() result straight
+                      // into putExtra is ambiguous for javac
+                      // (Serializable vs Bundle overloads both
+                      // match); a KeyEvent picks the Parcelable
+                      // overload unambiguously.
+                      KeyEvent keyEvent =
+                              (KeyEvent) intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                      if (keyEvent != null) {
+                          service.putExtra(Intent.EXTRA_KEY_EVENT, keyEvent);
                       }
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                           context.startForegroundService(service);
