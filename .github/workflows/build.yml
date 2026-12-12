@@ -67,6 +67,7 @@ jobs:
           import android.content.Intent;
           import android.database.Cursor;
           import android.net.Uri;
+          import android.os.Process;
           import android.os.ParcelFileDescriptor;
           import android.provider.DocumentsContract;
           import android.provider.OpenableColumns;
@@ -468,6 +469,7 @@ jobs:
           import android.database.Cursor;
           import android.media.RingtoneManager;
           import android.net.Uri;
+          import android.os.Process;
           import android.os.Build;
           import android.os.Environment;
           import android.provider.DocumentsContract;
@@ -786,6 +788,7 @@ jobs:
           import android.graphics.BitmapFactory;
           import android.media.MediaMetadataRetriever;
           import android.net.Uri;
+          import android.os.Process;
           import com.getcapacitor.JSObject;
           import com.getcapacitor.Plugin;
           import com.getcapacitor.PluginCall;
@@ -1172,6 +1175,7 @@ jobs:
           import android.media.session.MediaSession;
           import android.media.session.PlaybackState;
           import android.net.Uri;
+          import android.os.Process;
           import android.os.Build;
           import android.util.Log;
           import android.view.KeyEvent;
@@ -3145,6 +3149,7 @@ jobs:
 
           import android.content.Intent;
           import android.net.Uri;
+          import android.os.Process;
           import android.os.PowerManager;
           import android.provider.Settings;
           import com.getcapacitor.JSObject;
@@ -3507,9 +3512,12 @@ jobs:
 
           import android.media.AudioFormat;
           import android.media.MediaCodec;
+          import android.media.MediaCodecInfo;
+          import android.media.MediaCodecList;
           import android.media.MediaExtractor;
           import android.media.MediaFormat;
           import android.net.Uri;
+          import android.os.Process;
           import com.getcapacitor.JSArray;
           import com.getcapacitor.JSObject;
           import com.getcapacitor.Plugin;
@@ -3535,6 +3543,7 @@ jobs:
           import java.util.List;
           import java.util.Map;
           import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.atomic.AtomicBoolean;
           import java.util.concurrent.atomic.AtomicInteger;
           import java.util.concurrent.atomic.AtomicLong;
           import java.util.concurrent.atomic.AtomicReference;
@@ -3553,11 +3562,13 @@ jobs:
            *     owner's GitHub (resumable .part files, SHA-256
            *     verified when a pin is supplied, zip-slip guarded),
            *     reporting combined progress events.
-           *   align — decode the song's own file ONCE to 16 kHz
-           *     mono PCM (MediaExtractor/MediaCodec, while the
-           *     model loads in parallel), then run grammar-
-           *     constrained recognition over song segments on up
-           *     to 4 worker threads sharing the one model (the
+           *   align — stream-decode the song's own file to
+           *     16 kHz mono PCM (software codec, faster than
+           *     realtime, while the model loads in parallel) and
+           *     run grammar-constrained recognition over song
+           *     segments on at most 2 background-priority worker
+           *     threads sharing the one model, feeding samples
+           *     as they decode (the
            *     grammar is the downloaded lyrics' own lean anchor
            *     vocabulary, so the recognizers can only hear words
            *     that are in the lyrics). Returns timed words; the
@@ -3587,6 +3598,11 @@ jobs:
               // un-cancelled by the next call (or cancel the wrong
               // job) and run forever behind the banner.
               private final AtomicInteger generation = new AtomicInteger(0);
+              // Cleanup watcher for a run whose native thread
+              // outlived its bounded join (stuck recognizer):
+              // releaseModels joins it before closing models, so
+              // a Model is never closed under a live Recognizer.
+              private volatile Thread pendingCleanup = null;
 
               private boolean isCancelled(int gen) {
                   return gen != generation.get();
@@ -3675,16 +3691,27 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
-              /** One batched align progress event: integer
-               *  percent plus any newly released words (song
-               *  order). Called at most once per percent change
-               *  or section release — never per audio chunk. */
-              private void emitAlignProgress(int percent,
-                      JSONArray deltaWords) {
+              /** One batched align progress event (v18 honest
+               *  phases): weighted percent plus the two real
+               *  fractions behind it (decodePercent = PCM
+               *  samples decoded / planned, recognizePercent =
+               *  samples fed / planned), the current stage, and
+               *  any newly released words. Heartbeats carry the
+               *  same fields with heartbeat=true and are emitted
+               *  ONLY while samples actually advance or the
+               *  model is still preparing, so the JS stall
+               *  watchdog can trust silence. */
+              private void emitAlignProgress(int percent, String stage,
+                      int decodePercent, int recognizePercent,
+                      JSONArray deltaWords, boolean heartbeat) {
                   try {
                       JSObject data = new JSObject();
                       data.put("percent", percent);
                       data.put("phase", "align");
+                      data.put("stage", stage);
+                      data.put("decodePercent", decodePercent);
+                      data.put("recognizePercent", recognizePercent);
+                      if (heartbeat) data.put("heartbeat", true);
                       if (deltaWords != null && deltaWords.length() > 0) {
                           data.put("words", deltaWords);
                       }
@@ -3963,6 +3990,8 @@ jobs:
                   alignExecutor.execute(new Runnable() {
                       @Override
                       public void run() {
+                          Thread cleanup = pendingCleanup;
+                          if (cleanup != null) joinQuietly(cleanup);
                           synchronized (models) {
                               for (Model model : models.values()) {
                                   try { model.close(); } catch (Exception ignored) {}
@@ -3980,38 +4009,57 @@ jobs:
                   call.resolve();
               }
 
-              // Speed design (owner order 2026-12-12: matching
-              // reached only ~5-10% inside the old 10 s cap on
-              // his phone; banner allowance is now 30 s and
-              // alignment must be as fast as safely possible):
-              //   * model load + recognizer/grammar preparation
-              //     run on a side thread WHILE the song decodes,
-              //     so neither waits for the other;
-              //   * the song is decoded ONCE, single-pass, to
-              //     16 kHz mono PCM in memory (bulk buffer reads,
-              //     no per-sample ByteBuffer calls, no re-decode
-              //     per section);
-              //   * recognition then runs in PARALLEL over
-              //     segments (up to 4 recognizers sharing the one
-              //     model — Vosk models are explicitly shareable
-              //     across recognizer threads), each worker
-              //     pulling the next segment from a shared cursor
-              //     so a slow stretch never stalls the rest;
-              //   * 2-second feed chunks of short[] (half the
-              //     bridge/JNI chatter of the old 1 s byte feeds,
-              //     no byte packing);
-              //   * progress events are batched: one event per
-              //     integer percent change or word-section
-              //     release, never per chunk;
-              //   * words are released to the web layer in song
-              //     order (out-of-order segment results are
-              //     buffered) so progressive section merge keeps
-              //     working exactly as before.
+              // v18 FINAL fix design (2026-12-12, device-proven
+              // diagnosis): v17 decoded the WHOLE song before
+              // recognition started, and the decode ran at
+              // realtime pace — createDecoderByType picked the
+              // Samsung hardware codec with no operating-rate /
+              // priority hints, so a 4-minute song needed ~4
+              // minutes to decode inside a 30 s banner, progress
+              // sat at a fake prepare=10% masking decode's real
+              // 1-8%, the watchdog was fooled by any buffer
+              // movement, the decode loop busy-spun, and 4
+              // grammar creators + 4 workers at default priority
+              // crackled the playing music. Now:
+              //   * FAST DECODE: software codec preferred
+              //     (c2.android.* / OMX.google.* via
+              //     MediaCodecList — offline decode never touches
+              //     the hardware path music playback uses), with
+              //     KEY_OPERATING_RATE=max + KEY_PRIORITY=0;
+              //     hardware fallback keeps the same hints, last
+              //     resort retries with sane values if configure
+              //     rejects them.
+              //   * STREAMING: decode publishes 16 kHz mono PCM
+              //     into a shared growing buffer; recognition
+              //     workers claim segments and feed as samples
+              //     arrive — no whole-song barrier, first words
+              //     land while the tail still decodes.
+              //     Progressive in-order section release and the
+              //     30 s banner cap are unchanged.
+              //   * HONEST PROGRESS: percent is the weighted sum
+              //     of the real decode and recognize fractions
+              //     (mirrors combineAlignProgress in
+              //     lyrics-align.ts); preparation earns nothing.
+              //   * WATCHDOGS on actual sample advancement: decode
+              //     fails visibly after 6 s without PCM growth;
+              //     recognition drops to a single worker after
+              //     4 s without fed-sample growth; the JS watchdog
+              //     fails the run after 8 s of native silence
+              //     (visible fail inside the 5-8 s limit).
+              //   * CPU DISCIPLINE (music quality first): every
+              //     alignment thread runs at background priority,
+              //     grammar creation is sequential, at most 2
+              //     recognition workers, 0.5 s feeds with yields,
+              //     blocking codec dequeues (no busy-spin).
+              //   * Zero-size sample/output buffers are guarded
+              //     so they can never spin the decode loop.
               private static final int ALIGN_SAMPLE_RATE = 16000;
               private static final int ALIGN_OVERLAP_SAMPLES = 12800;
-              private static final int ALIGN_FEED_SAMPLES = 32768;
+              private static final int ALIGN_FEED_SAMPLES = 8192;
               private static final int ALIGN_MAX_SAMPLES =
                       ALIGN_SAMPLE_RATE * 60 * 20;
+              private static final long ALIGN_DECODE_STALL_MS = 6000;
+              private static final long ALIGN_FALLBACK_MS = 4000;
 
               /** One recognition segment: a core range of the song
                *  this segment owns, plus a short overlap on each
@@ -4028,58 +4076,132 @@ jobs:
                   int sent = 0;
               }
 
-              /** Decoded 16 kHz mono PCM for the whole song. */
+              /** Shared growing 16 kHz mono PCM. The decode thread
+               *  writes samples then publishes count (volatile);
+               *  workers read count, then only samples below it.
+               *  Growth swaps in a larger copy — a worker holding
+               *  the old array still reads valid, unchanged data
+               *  (it caps reads at that array's length). Workers
+               *  wait() on this object for more audio. */
               private static class Pcm {
-                  short[] samples;
-                  int count;
+                  volatile short[] samples;
+                  volatile int count = 0;
+                  volatile boolean decodeDone = false;
+                  volatile String decodeError = null;
+
+                  Pcm(int capacity) {
+                      samples = new short[Math.max(
+                              ALIGN_SAMPLE_RATE, capacity)];
+                  }
+
+                  void publish(int newCount) {
+                      count = newCount;
+                      synchronized (this) {
+                          notifyAll();
+                      }
+                  }
+
+                  void finish(String error) {
+                      decodeError = error;
+                      decodeDone = true;
+                      synchronized (this) {
+                          notifyAll();
+                      }
+                  }
               }
 
-              /** Shared state of one parallel recognition run:
-               *  segment cursor, fed-sample progress accounting,
-               *  in-order word release, first error. */
+              /** Shared state of one streaming recognition run:
+               *  dynamic segment claiming (song order), honest
+               *  progress accounting, in-order word release,
+               *  single-thread fallback flag, first error. */
               private class AlignRun {
-                  final List<Segment> segments;
-                  final long plannedFeedSamples;
+                  final Pcm pcm;
+                  final List<Segment> segments =
+                          new ArrayList<Segment>();
                   final AtomicLong fedSamples = new AtomicLong(0);
-                  final AtomicInteger nextSegment = new AtomicInteger(0);
+                  final AtomicLong plannedSamples;
                   final AtomicReference<String> firstError =
                           new AtomicReference<String>(null);
+                  final AtomicBoolean singleThreadMode =
+                          new AtomicBoolean(false);
+                  volatile boolean prepareDone = false;
                   int nextRelease = 0;
-                  int lastPercent = 12;
+                  int claimCursor = 0;
+                  int claimIndex = 0;
+                  int lastPercent = -1;
                   boolean complete = false;
 
-                  AlignRun(List<Segment> segments) {
-                      this.segments = segments;
-                      long planned = 0;
-                      for (Segment seg : segments) {
-                          planned += seg.feedEnd - seg.feedStart;
+                  AlignRun(Pcm pcm, long planned) {
+                      this.pcm = pcm;
+                      this.plannedSamples = new AtomicLong(
+                              Math.max(1, planned));
+                  }
+
+                  int decodePercentLocked() {
+                      if (pcm.decodeDone && pcm.decodeError == null) {
+                          return 100;
                       }
-                      this.plannedFeedSamples = Math.max(1, planned);
+                      long planned = Math.max(1,
+                              plannedSamples.get());
+                      return (int) Math.min(99,
+                              pcm.count * 100L / planned);
+                  }
+
+                  int recognizePercentLocked() {
+                      if (complete) return 100;
+                      // Fed includes segment overlaps (~8% extra).
+                      long plannedFeed = Math.max(1,
+                              plannedSamples.get() * 108 / 100);
+                      return (int) Math.min(99,
+                              fedSamples.get() * 100 / plannedFeed);
                   }
 
                   int percentLocked() {
                       if (complete) return 100;
-                      int percent = 12 + (int) (87 * fedSamples.get()
-                              / plannedFeedSamples);
+                      int percent = (int) Math.floor(
+                              decodePercentLocked() * 0.35
+                                      + recognizePercentLocked()
+                                              * 0.65);
                       return Math.min(99, percent);
                   }
 
-                  void emitLocked(JSONArray deltaWords) {
+                  String stageLocked() {
+                      if (fedSamples.get() > 0) return "recognize";
+                      if (pcm.count > 0 && !pcm.decodeDone) {
+                          return "decode";
+                      }
+                      return "prepare";
+                  }
+
+                  void emitLocked(JSONArray deltaWords, boolean force) {
                       int percent = percentLocked();
-                      if (percent != lastPercent
+                      if (force || percent != lastPercent
                               || (deltaWords != null
                                       && deltaWords.length() > 0)) {
                           lastPercent = percent;
-                          emitAlignProgress(percent, deltaWords);
+                          emitAlignProgress(percent, stageLocked(),
+                                  decodePercentLocked(),
+                                  recognizePercentLocked(),
+                                  deltaWords, force);
+                      }
+                  }
+
+                  void heartbeat() {
+                      synchronized (this) {
+                          emitLocked(null, true);
+                      }
+                  }
+
+                  void decodeAdvanced() {
+                      synchronized (this) {
+                          emitLocked(null, false);
                       }
                   }
 
                   void addFed(long samples) {
                       fedSamples.addAndGet(samples);
                       synchronized (this) {
-                          if (percentLocked() != lastPercent) {
-                              emitLocked(null);
-                          }
+                          emitLocked(null, false);
                       }
                   }
 
@@ -4089,27 +4211,76 @@ jobs:
                       }
                   }
 
+                  /** Claims the next segment in song order: two
+                   *  short opening segments so the first matched
+                   *  section lands early (progressive merge), then
+                   *  ~24 s segments. Returns null once decoding
+                   *  is done and every sample is claimed. A
+                   *  segment claimed ahead of the decoder simply
+                   *  waits for its samples (streaming). */
+                  Segment claimSegment() {
+                      synchronized (this) {
+                          if (pcm.decodeDone
+                                  && claimCursor >= pcm.count) {
+                              return null;
+                          }
+                          int size = claimIndex < 2
+                                  ? 12 * ALIGN_SAMPLE_RATE
+                                  : 24 * ALIGN_SAMPLE_RATE;
+                          Segment seg = new Segment();
+                          seg.coreStart = claimCursor;
+                          seg.coreEnd = claimCursor + size;
+                          seg.feedStart = Math.max(0,
+                                  seg.coreStart
+                                          - ALIGN_OVERLAP_SAMPLES);
+                          seg.feedEnd = seg.coreEnd
+                                  + ALIGN_OVERLAP_SAMPLES;
+                          segments.add(seg);
+                          claimCursor = seg.coreEnd;
+                          claimIndex += 1;
+                          return seg;
+                      }
+                  }
+
                   void segmentWordsChanged(Segment seg) {
                       synchronized (this) {
                           releaseLocked();
                       }
                   }
 
-                  void segmentFinished(Segment seg, boolean fullyFed) {
+                  void segmentFinished(Segment seg,
+                          boolean fullyFed) {
                       synchronized (seg) {
                           seg.done = true;
                           seg.complete = fullyFed;
                       }
                       synchronized (this) {
-                          boolean all = true;
+                          refreshCompleteLocked();
+                          releaseLocked();
+                          if (complete) emitLocked(null, true);
+                      }
+                  }
+
+                  void refreshCompleteLocked() {
+                      boolean all = pcm.decodeDone
+                              && pcm.decodeError == null
+                              && claimCursor >= pcm.count
+                              && !segments.isEmpty();
+                      if (all) {
                           for (Segment s : segments) {
                               synchronized (s) {
-                                  if (!s.complete) all = false;
+                                  if (!s.done || !s.complete) {
+                                      all = false;
+                                  }
                               }
                           }
-                          complete = all;
-                          releaseLocked();
-                          if (complete) emitLocked(null);
+                      }
+                      complete = all;
+                  }
+
+                  void refreshComplete() {
+                      synchronized (this) {
+                          refreshCompleteLocked();
                       }
                   }
 
@@ -4127,13 +4298,16 @@ jobs:
                               try {
                                   for (int i = seg.sent;
                                           i < seg.words.length(); i++) {
-                                      delta.put(seg.words.getJSONObject(i));
+                                      delta.put(seg.words
+                                              .getJSONObject(i));
                                   }
                               } catch (Exception ignored) {}
                               seg.sent = seg.words.length();
                               done = seg.done;
                           }
-                          if (delta.length() > 0) emitLocked(delta);
+                          if (delta.length() > 0) {
+                              emitLocked(delta, false);
+                          }
                           if (done) {
                               nextRelease += 1;
                           } else {
@@ -4148,9 +4322,15 @@ jobs:
                       }
                   }
 
+                  List<Segment> segmentSnapshot() {
+                      synchronized (this) {
+                          return new ArrayList<Segment>(segments);
+                      }
+                  }
+
                   int wordCount() {
                       int total = 0;
-                      for (Segment seg : segments) {
+                      for (Segment seg : segmentSnapshot()) {
                           synchronized (seg) {
                               total += seg.words.length();
                           }
@@ -4159,19 +4339,24 @@ jobs:
                   }
 
                   JSONArray allWordsSorted() {
-                      List<JSONObject> all = new ArrayList<JSONObject>();
-                      for (Segment seg : segments) {
+                      List<JSONObject> all =
+                              new ArrayList<JSONObject>();
+                      for (Segment seg : segmentSnapshot()) {
                           synchronized (seg) {
                               try {
-                                  for (int i = 0; i < seg.words.length(); i++) {
-                                      all.add(seg.words.getJSONObject(i));
+                                  for (int i = 0;
+                                          i < seg.words.length(); i++) {
+                                      all.add(seg.words
+                                              .getJSONObject(i));
                                   }
                               } catch (Exception ignored) {}
                           }
                       }
-                      Collections.sort(all, new Comparator<JSONObject>() {
+                      Collections.sort(all,
+                              new Comparator<JSONObject>() {
                           @Override
-                          public int compare(JSONObject a, JSONObject b) {
+                          public int compare(JSONObject a,
+                                  JSONObject b) {
                               return Double.compare(
                                       a.optDouble("start", 0),
                                       b.optDouble("start", 0));
@@ -4180,6 +4365,55 @@ jobs:
                       JSONArray out = new JSONArray();
                       for (JSONObject word : all) out.put(word);
                       return out;
+                  }
+              }
+
+              /** Music quality first: every alignment thread runs
+               *  at Android background priority so playback (and
+               *  the UI) always wins the CPU. */
+              private void backgroundPriority() {
+                  try {
+                      Process.setThreadPriority(
+                              Process.THREAD_PRIORITY_BACKGROUND);
+                  } catch (Exception ignored) {}
+                  try {
+                      Thread.currentThread().setPriority(
+                              Thread.MIN_PRIORITY + 1);
+                  } catch (Exception ignored) {}
+              }
+
+              private boolean joinBounded(Thread thread, long untilMs) {
+                  if (thread == null) return true;
+                  boolean interrupted = false;
+                  while (thread.isAlive()
+                          && System.currentTimeMillis() < untilMs) {
+                      try {
+                          thread.join(100);
+                      } catch (InterruptedException ie) {
+                          interrupted = true;
+                      }
+                  }
+                  if (interrupted) {
+                      Thread.currentThread().interrupt();
+                  }
+                  return !thread.isAlive();
+              }
+
+              private boolean anyAlive(List<Thread> threads) {
+                  for (Thread thread : threads) {
+                      if (thread.isAlive()) return true;
+                  }
+                  return false;
+              }
+
+              private void closeRecognizers(
+                      List<Recognizer> recognizers) {
+                  synchronized (recognizers) {
+                      for (Recognizer recognizer : recognizers) {
+                          try { recognizer.close(); }
+                          catch (Exception ignored) {}
+                      }
+                      recognizers.clear();
                   }
               }
 
@@ -4199,102 +4433,242 @@ jobs:
                   alignExecutor.execute(new Runnable() {
                       @Override
                       public void run() {
+                          backgroundPriority();
                           final List<Recognizer> recognizers =
                                   Collections.synchronizedList(
                                           new ArrayList<Recognizer>());
+                          final List<Thread> workers =
+                                  new ArrayList<Thread>();
                           Thread prepare = null;
+                          Thread decode = null;
                           try {
                               final String grammarJson =
                                       buildGrammarJson(grammar);
                               int cores = Runtime.getRuntime()
                                       .availableProcessors();
+                              // Max 2 workers (was 4): parallel
+                              // enough to stay fast, light enough
+                              // that music never crackles.
                               final int recognizerCount =
-                                      cores >= 6 ? 4 : (cores >= 4 ? 3 : 2);
-                              emitProgress(1, "align");
-                              // Prepare (model load + grammar
-                              // compilation for every worker) in
-                              // parallel with decoding below: the
-                              // two slowest fixed costs overlap
-                              // instead of adding up.
-                              final AtomicReference<Exception> prepareError =
-                                      new AtomicReference<Exception>(null);
+                                      cores >= 4 ? 2 : 1;
+                              long planned = durationSec > 0
+                                      ? (long) (durationSec
+                                              * ALIGN_SAMPLE_RATE)
+                                      : (long) ALIGN_SAMPLE_RATE * 240;
+                              planned = Math.min(planned,
+                                      ALIGN_MAX_SAMPLES);
+                              final Pcm pcm = new Pcm((int) Math.min(
+                                      ALIGN_MAX_SAMPLES,
+                                      planned + ALIGN_SAMPLE_RATE));
+                              final AlignRun run =
+                                      new AlignRun(pcm, planned);
+                              // Honest zero: preparation earns no
+                              // percent until audio actually moves.
+                              run.heartbeat();
+                              final AtomicReference<Exception>
+                                      prepareError =
+                                      new AtomicReference<Exception>(
+                                              null);
+                              // Prepare (model load + SEQUENTIAL
+                              // grammar creation) overlaps decode;
+                              // neither waits for the other, and
+                              // recognition streams behind decode.
                               prepare = new Thread(new Runnable() {
                                   @Override
                                   public void run() {
+                                      backgroundPriority();
                                       try {
-                                          final Model model =
+                                          Model model =
                                                   getModel(language);
-                                          // Grammar compilation for
-                                          // every worker in parallel
-                                          // too — it is pure CPU and
-                                          // the cores are otherwise
-                                          // waiting on the decoder.
-                                          List<Thread> creators =
-                                                  new ArrayList<Thread>();
+                                          run.heartbeat();
                                           for (int i = 0;
-                                                  i < recognizerCount; i++) {
-                                              Thread creator = new Thread(
-                                                      new Runnable() {
-                                                  @Override
-                                                  public void run() {
-                                                      if (isCancelled(gen)
-                                                              || System
-                                                                      .currentTimeMillis()
-                                                                      > deadlineMs) {
-                                                          return;
-                                                      }
-                                                      try {
-                                                          recognizers.add(
-                                                                  createRecognizer(
-                                                                          model,
-                                                                          grammarJson));
-                                                      } catch (Exception ex) {
-                                                          prepareError
-                                                                  .compareAndSet(
-                                                                          null,
-                                                                          ex);
-                                                      }
+                                                  i < recognizerCount;
+                                                  i++) {
+                                              if (isCancelled(gen)
+                                                      || System
+                                                              .currentTimeMillis()
+                                                              > deadlineMs) {
+                                                  break;
+                                              }
+                                              try {
+                                                  recognizers.add(
+                                                          createRecognizer(
+                                                                  model,
+                                                                  grammarJson));
+                                              } catch (Exception ex) {
+                                                  if (recognizers
+                                                          .isEmpty()) {
+                                                      throw ex;
                                                   }
-                                              }, "velotone-align-create");
-                                              creators.add(creator);
+                                                  break;
+                                              }
+                                              run.heartbeat();
                                           }
-                                          for (Thread creator : creators) {
-                                              creator.start();
-                                          }
-                                          for (Thread creator : creators) {
-                                              joinQuietly(creator);
-                                          }
-                                          emitProgress(10, "align");
                                       } catch (Exception ex) {
                                           prepareError.compareAndSet(
                                                   null, ex);
+                                      } finally {
+                                          run.prepareDone = true;
                                       }
                                   }
                               }, "velotone-align-prepare");
+                              decode = new Thread(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      backgroundPriority();
+                                      try {
+                                          decodeIntoPcm(ref, gen,
+                                                  deadlineMs,
+                                                  durationSec, pcm,
+                                                  run);
+                                          pcm.finish(null);
+                                      } catch (Exception ex) {
+                                          pcm.finish(isCancelled(gen)
+                                                  ? "cancelled"
+                                                  : ex.getMessage());
+                                      }
+                                  }
+                              }, "velotone-align-decode");
                               prepare.start();
-                              Pcm pcm = null;
-                              Exception decodeError = null;
-                              try {
-                                  pcm = decodeToPcm16k(ref, gen, deadlineMs,
-                                          durationSec);
-                              } catch (Exception ex) {
-                                  decodeError = ex;
-                              }
-                              joinQuietly(prepare);
+                              decode.start();
+                              joinBounded(prepare, deadlineMs + 5000);
+                              run.prepareDone = true;
                               if (isCancelled(gen)) {
                                   throw new Exception("cancelled");
                               }
-                              if (decodeError != null) throw decodeError;
                               if (prepareError.get() != null) {
                                   throw prepareError.get();
                               }
-                              if (pcm == null || pcm.count == 0
-                                      || System.currentTimeMillis()
-                                              > deadlineMs) {
-                                  // Nothing decoded, or the whole
-                                  // allowance went on preparation:
-                                  // resolve empty (primary timing
-                                  // stays), never hang.
+                              if (recognizers.isEmpty()) {
+                                  throw new Exception(
+                                          "recognizer unavailable");
+                              }
+                              int workerCount = Math.min(
+                                      recognizers.size(), 2);
+                              for (int w = 0; w < workerCount; w++) {
+                                  final int workerIndex = w;
+                                  final Recognizer recognizer =
+                                          recognizers.get(w);
+                                  Thread worker = new Thread(
+                                          new Runnable() {
+                                      @Override
+                                      public void run() {
+                                          backgroundPriority();
+                                          short[] feedBuffer =
+                                                  new short[
+                                                          ALIGN_FEED_SAMPLES];
+                                          while (!isCancelled(gen)) {
+                                              // Single-thread
+                                              // fallback: extra
+                                              // workers retire at
+                                              // segment boundaries.
+                                              if (run.singleThreadMode
+                                                              .get()
+                                                      && workerIndex
+                                                              > 0) {
+                                                  break;
+                                              }
+                                              Segment seg =
+                                                      run.claimSegment();
+                                              if (seg == null) break;
+                                              boolean fullyFed = false;
+                                              try {
+                                                  fullyFed =
+                                                          recognizeSegment(
+                                                                  recognizer,
+                                                                  seg,
+                                                                  pcm,
+                                                                  feedBuffer,
+                                                                  run,
+                                                                  gen,
+                                                                  deadlineMs);
+                                              } catch (Exception ex) {
+                                                  if (!isCancelled(
+                                                          gen)) {
+                                                      run.recordError(
+                                                              ex.getMessage());
+                                                  }
+                                              } finally {
+                                                  run.segmentFinished(
+                                                          seg,
+                                                          fullyFed);
+                                              }
+                                          }
+                                      }
+                                  }, "velotone-align-worker-" + w);
+                                  workers.add(worker);
+                              }
+                              for (Thread worker : workers) {
+                                  worker.start();
+                              }
+                              // Supervisor: heartbeat only while
+                              // samples advance, single-thread
+                              // fallback on recognition stall,
+                              // hard bound so a stuck native call
+                              // can never hang the banner or the
+                              // executor (JS watchdog is the outer
+                              // guarantee at 8 s of silence).
+                              long lastFed = run.fedSamples.get();
+                              int lastCount = pcm.count;
+                              long lastAdvanceMs =
+                                      System.currentTimeMillis();
+                              long lastHeartbeatMs = 0;
+                              boolean fallbackApplied = false;
+                              while (anyAlive(workers)
+                                      || (decode.isAlive()
+                                              && !pcm.decodeDone)) {
+                                  long now =
+                                          System.currentTimeMillis();
+                                  if (isCancelled(gen)
+                                          || now > deadlineMs + 8000) {
+                                      break;
+                                  }
+                                  long fed = run.fedSamples.get();
+                                  int count = pcm.count;
+                                  if (fed != lastFed
+                                          || count != lastCount) {
+                                      lastFed = fed;
+                                      lastCount = count;
+                                      lastAdvanceMs = now;
+                                  }
+                                  if (now - lastHeartbeatMs >= 2000
+                                          && now - lastAdvanceMs
+                                                  < 2000) {
+                                      run.heartbeat();
+                                      lastHeartbeatMs = now;
+                                  }
+                                  if (!fallbackApplied
+                                          && workerCount > 1
+                                          && pcm.decodeDone
+                                          && anyAlive(workers)
+                                          && now - lastAdvanceMs
+                                                  >= ALIGN_FALLBACK_MS) {
+                                      run.singleThreadMode.set(true);
+                                      fallbackApplied = true;
+                                  }
+                                  try { Thread.sleep(200); }
+                                  catch (InterruptedException ie) {
+                                      Thread.currentThread()
+                                              .interrupt();
+                                      break;
+                                  }
+                              }
+                              joinBounded(decode,
+                                      System.currentTimeMillis()
+                                              + 3000);
+                              if (isCancelled(gen)) {
+                                  throw new Exception("cancelled");
+                              }
+                              String decodeError = pcm.decodeError;
+                              if (decodeError != null
+                                      && run.wordCount() == 0) {
+                                  // Visible failure (decoder
+                                  // stalled / unreadable file),
+                                  // never a frozen percent.
+                                  throw new Exception(decodeError);
+                              }
+                              if (pcm.count == 0
+                                      && run.wordCount() == 0) {
                                   JSObject empty = new JSObject();
                                   empty.put("words", new JSONArray());
                                   empty.put("mode", grammarJson != null
@@ -4303,87 +4677,65 @@ jobs:
                                   call.resolve(empty);
                                   return;
                               }
-                              List<Segment> segments =
-                                      planSegments(pcm.count);
-                              final AlignRun run = new AlignRun(segments);
-                              emitProgress(12, "align");
-                              final Pcm pcmFinal = pcm;
-                              int workerCount = Math.min(
-                                      recognizers.size(), segments.size());
-                              List<Thread> workers =
-                                      new ArrayList<Thread>();
-                              for (int w = 0; w < workerCount; w++) {
-                                  final Recognizer recognizer =
-                                          recognizers.get(w);
-                                  Thread worker = new Thread(new Runnable() {
-                                      @Override
-                                      public void run() {
-                                          short[] feedBuffer = new short[
-                                                  ALIGN_FEED_SAMPLES];
-                                          while (!isCancelled(gen)) {
-                                              int index = run.nextSegment
-                                                      .getAndIncrement();
-                                              if (index >= segments.size()) {
-                                                  break;
-                                              }
-                                              Segment seg =
-                                                      segments.get(index);
-                                              boolean fullyFed = false;
-                                              try {
-                                                  fullyFed = recognizeSegment(
-                                                          recognizer, seg,
-                                                          pcmFinal, feedBuffer,
-                                                          run, gen,
-                                                          deadlineMs);
-                                              } catch (Exception ex) {
-                                                  if (!isCancelled(gen)) {
-                                                      run.recordError(
-                                                              ex.getMessage());
-                                                  }
-                                              } finally {
-                                                  run.segmentFinished(
-                                                          seg, fullyFed);
-                                              }
-                                          }
-                                      }
-                                  }, "velotone-align-worker-" + w);
-                                  workers.add(worker);
-                              }
-                              for (Thread worker : workers) worker.start();
-                              for (Thread worker : workers) {
-                                  joinQuietly(worker);
-                              }
-                              if (isCancelled(gen)) {
-                                  throw new Exception("cancelled");
-                              }
                               String error = run.firstError.get();
-                              if (error != null && run.wordCount() == 0) {
+                              if (error != null
+                                      && run.wordCount() == 0) {
                                   throw new Exception(error);
                               }
+                              run.refreshComplete();
                               JSObject out = new JSObject();
                               out.put("words", run.allWordsSorted());
                               out.put("mode", grammarJson != null
                                       ? "grammar" : "free");
                               out.put("complete", run.isComplete());
-                              if (run.isComplete()) {
-                                  emitProgress(100, "align");
-                              }
+                              if (run.isComplete()) run.heartbeat();
                               call.resolve(out);
                           } catch (Exception ex) {
                               call.reject("Alignment failed: "
                                       + ex.getMessage());
                           } finally {
-                              // Workers and the prepare thread are
-                              // always joined before recognizers
-                              // close, so releaseModels (queued
-                              // behind this task) can never close
-                              // a model under a live recognizer.
-                              joinQuietly(prepare);
-                              synchronized (recognizers) {
-                                  for (Recognizer recognizer : recognizers) {
-                                      try { recognizer.close(); }
-                                      catch (Exception ignored) {}
+                              // Bounded cleanup: recognizers close
+                              // only after their threads die. If a
+                              // native call outlives the bound, a
+                              // watcher closes them later and
+                              // releaseModels joins that watcher
+                              // before closing models — never a
+                              // close under a live recognizer,
+                              // never a hung executor.
+                              final List<Thread> pending =
+                                      new ArrayList<Thread>();
+                              if (prepare != null
+                                      && prepare.isAlive()) {
+                                  pending.add(prepare);
+                              }
+                              if (decode != null
+                                      && decode.isAlive()) {
+                                  pending.add(decode);
+                              }
+                              for (Thread worker : workers) {
+                                  if (worker.isAlive()) {
+                                      pending.add(worker);
                                   }
+                              }
+                              if (pending.isEmpty()) {
+                                  closeRecognizers(recognizers);
+                              } else {
+                                  Thread watcher = new Thread(
+                                          new Runnable() {
+                                      @Override
+                                      public void run() {
+                                          backgroundPriority();
+                                          for (Thread thread
+                                                  : pending) {
+                                              joinQuietly(thread);
+                                          }
+                                          closeRecognizers(
+                                                  recognizers);
+                                      }
+                                  }, "velotone-align-cleanup");
+                                  watcher.setDaemon(true);
+                                  pendingCleanup = watcher;
+                                  watcher.start();
                               }
                           }
                       }
@@ -4411,7 +4763,9 @@ jobs:
                *  vocabulary to anchor words. */
               private String buildGrammarJson(JSArray grammar)
                       throws Exception {
-                  if (grammar == null || grammar.length() == 0) return null;
+                  if (grammar == null || grammar.length() == 0) {
+                      return null;
+                  }
                   LinkedHashSet<String> unique =
                           new LinkedHashSet<String>();
                   for (int i = 0; i < grammar.length(); i++) {
@@ -4439,44 +4793,15 @@ jobs:
                   return recognizer;
               }
 
-              /** Segment plan: two short opening segments so the
-               *  first matched section lands early (progressive
-               *  merge), then ~24 s segments the workers pull
-               *  from the shared cursor for load balance. A tiny
-               *  tail is merged into the last segment. */
-              private List<Segment> planSegments(int totalSamples) {
-                  List<Segment> segments = new ArrayList<Segment>();
-                  int pos = 0;
-                  int index = 0;
-                  while (pos < totalSamples) {
-                      int remaining = totalSamples - pos;
-                      int size = index < 2
-                              && totalSamples > 20 * ALIGN_SAMPLE_RATE
-                              ? 12 * ALIGN_SAMPLE_RATE
-                              : 24 * ALIGN_SAMPLE_RATE;
-                      if (remaining <= size + 8 * ALIGN_SAMPLE_RATE) {
-                          size = remaining;
-                      }
-                      Segment seg = new Segment();
-                      seg.coreStart = pos;
-                      seg.coreEnd = pos + size;
-                      seg.feedStart = Math.max(0,
-                              pos - ALIGN_OVERLAP_SAMPLES);
-                      seg.feedEnd = Math.min(totalSamples,
-                              pos + size + ALIGN_OVERLAP_SAMPLES);
-                      segments.add(seg);
-                      pos += size;
-                      index += 1;
-                  }
-                  return segments;
-              }
-
               /** Recognizes one segment on this worker's own
-               *  recognizer. Returns true when the whole segment
-               *  was fed, false when the deadline stopped it
-               *  early (words heard so far are kept; the web
-               *  layer's confidence gate decides). Throws only
-               *  on cancellation or recognizer failure. */
+               *  recognizer, STREAMING: feeds samples as the
+               *  decoder publishes them and waits (never spins)
+               *  when it catches up. Returns true when every
+               *  existing core sample was fed, false when the
+               *  deadline stopped it early (words heard so far
+               *  are kept; the web layer's confidence gate
+               *  decides). Throws only on cancellation or
+               *  recognizer failure. */
               private boolean recognizeSegment(Recognizer recognizer,
                       Segment seg, Pcm pcm, short[] feedBuffer,
                       AlignRun run, int gen, long deadlineMs)
@@ -4490,7 +4815,7 @@ jobs:
                           / (double) ALIGN_SAMPLE_RATE;
                   int pos = seg.feedStart;
                   boolean fullyFed = true;
-                  while (pos < seg.feedEnd) {
+                  while (true) {
                       if (isCancelled(gen)) {
                           throw new Exception("cancelled");
                       }
@@ -4498,41 +4823,155 @@ jobs:
                           fullyFed = false;
                           break;
                       }
-                      int len = Math.min(ALIGN_FEED_SAMPLES,
-                              seg.feedEnd - pos);
-                      System.arraycopy(pcm.samples, pos, feedBuffer, 0, len);
-                      if (recognizer.acceptWaveForm(feedBuffer, len)) {
-                          int added = collectWords(seg,
-                                  recognizer.getResult(), feedStartSec,
-                                  coreStartSec, coreEndSec);
-                          if (added > 0) run.segmentWordsChanged(seg);
+                      short[] samples = pcm.samples;
+                      int available = Math.min(seg.feedEnd,
+                              Math.min(pcm.count, samples.length));
+                      if (pos < available) {
+                          int len = Math.min(feedBuffer.length,
+                                  available - pos);
+                          System.arraycopy(samples, pos, feedBuffer,
+                                  0, len);
+                          if (recognizer.acceptWaveForm(feedBuffer,
+                                  len)) {
+                              int added = collectWords(seg,
+                                      recognizer.getResult(),
+                                      feedStartSec, coreStartSec,
+                                      coreEndSec);
+                              if (added > 0) {
+                                  run.segmentWordsChanged(seg);
+                              }
+                          }
+                          pos += len;
+                          run.addFed(len);
+                          // Yield between 0.5 s feeds: playback
+                          // always wins the CPU.
+                          Thread.yield();
+                          continue;
                       }
-                      pos += len;
-                      run.addFed(len);
+                      if (pcm.decodeDone) {
+                          fullyFed = pos >= Math.min(seg.coreEnd,
+                                  pcm.count);
+                          break;
+                      }
+                      synchronized (pcm) {
+                          try { pcm.wait(50); }
+                          catch (InterruptedException ie) {
+                              throw new Exception("cancelled");
+                          }
+                      }
                   }
                   if (pos > seg.feedStart && !isCancelled(gen)) {
                       int added = collectWords(seg,
-                              recognizer.getFinalResult(), feedStartSec,
-                              coreStartSec, coreEndSec);
+                              recognizer.getFinalResult(),
+                              feedStartSec, coreStartSec, coreEndSec);
                       if (added > 0) run.segmentWordsChanged(seg);
                   }
                   return fullyFed;
               }
 
-              /** Decodes the song file ONCE to 16 kHz mono PCM16
-               *  in memory. Bulk buffer reads (ShortBuffer /
-               *  FloatBuffer) instead of per-sample ByteBuffer
-               *  calls, O(1)-state streaming resampler, codec
-               *  drained in both directions, hard deadline +
-               *  10 s no-progress watchdog, resources released in
-               *  finally. Progress 1-8% of the matching banner
-               *  (model preparation overlaps this phase and
-               *  reports 10% when ready; recognition is 12-99%). On
-               *  deadline the partial PCM is returned; the
-               *  caller decides. Throws on cancel/failure. */
-              private Pcm decodeToPcm16k(String ref, int gen,
-                      long deadlineMs, double durationSec)
-                      throws Exception {
+              /** Finds a software decoder for the mime type
+               *  (c2.android.* / OMX.google.*), or null. Software
+               *  decode is preferred for offline alignment: it
+               *  runs as fast as the CPU allows and never
+               *  contends with the hardware path music playback
+               *  uses (the v17 realtime-paced stall). */
+              private String findSoftwareDecoder(String mime) {
+                  try {
+                      MediaCodecList list = new MediaCodecList(
+                              MediaCodecList.REGULAR_CODECS);
+                      for (MediaCodecInfo info
+                              : list.getCodecInfos()) {
+                          if (info.isEncoder()) continue;
+                          String name = info.getName()
+                                  .toLowerCase();
+                          if (!name.startsWith("c2.android.")
+                                  && !name.startsWith(
+                                          "omx.google.")) {
+                              continue;
+                          }
+                          for (String type
+                                  : info.getSupportedTypes()) {
+                              if (type.equalsIgnoreCase(mime)) {
+                                  return info.getName();
+                              }
+                          }
+                      }
+                  } catch (Exception ignored) {}
+                  return null;
+              }
+
+              /** Creates and configures a decoder for OFFLINE
+               *  (faster-than-realtime) decode: operating rate
+               *  max + realtime priority, software codec first,
+               *  hardware fallback with the same hints, and a
+               *  last-resort retry with sane values if a codec
+               *  rejects the aggressive hints at configure. */
+              private MediaCodec createFastDecoder(String mime,
+                      MediaFormat format) throws Exception {
+                  try {
+                      format.setInteger(
+                              MediaFormat.KEY_OPERATING_RATE,
+                              Integer.MAX_VALUE);
+                  } catch (Exception ignored) {}
+                  try {
+                      format.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                  } catch (Exception ignored) {}
+                  String software = findSoftwareDecoder(mime);
+                  if (software != null) {
+                      MediaCodec codec = null;
+                      try {
+                          codec = MediaCodec.createByCodecName(
+                                  software);
+                          codec.configure(format, null, null, 0);
+                          codec.start();
+                          return codec;
+                      } catch (Exception ex) {
+                          if (codec != null) {
+                              try { codec.release(); }
+                              catch (Exception ignored) {}
+                          }
+                      }
+                  }
+                  MediaCodec codec =
+                          MediaCodec.createDecoderByType(mime);
+                  try {
+                      codec.configure(format, null, null, 0);
+                      codec.start();
+                      return codec;
+                  } catch (Exception ex) {
+                      try { codec.release(); }
+                      catch (Exception ignored) {}
+                      try {
+                          format.setInteger(
+                                  MediaFormat.KEY_OPERATING_RATE,
+                                  192000);
+                      } catch (Exception ignored) {}
+                      try {
+                          format.setInteger(
+                                  MediaFormat.KEY_PRIORITY, 1);
+                      } catch (Exception ignored) {}
+                      MediaCodec fallback =
+                              MediaCodec.createDecoderByType(mime);
+                      fallback.configure(format, null, null, 0);
+                      fallback.start();
+                      return fallback;
+                  }
+              }
+
+              /** Decodes the song file to 16 kHz mono PCM16,
+               *  publishing samples into the shared buffer as
+               *  they arrive so recognition overlaps decode.
+               *  Bulk buffer reads, O(1)-state streaming
+               *  resampler, blocking codec dequeues (no spin),
+               *  zero-size sample/output guards, and a watchdog
+               *  on actual PCM sample advancement: 6 s without
+               *  growth fails visibly instead of hanging behind
+               *  a frozen percent. On deadline the partial PCM
+               *  stands; the caller decides. Throws on
+               *  cancel/failure/stall. */
+              private void decodeIntoPcm(String ref, int gen,
+                      long deadlineMs, double durationSec, Pcm pcm,
+                      AlignRun run) throws Exception {
                   MediaExtractor extractor = new MediaExtractor();
                   MediaCodec codec = null;
                   try {
@@ -4541,18 +4980,21 @@ jobs:
                                   Uri.parse(ref), null);
                       } else if (ref.startsWith("file://")) {
                           String path = Uri.parse(ref).getPath();
-                          extractor.setDataSource(path != null ? path : ref);
+                          extractor.setDataSource(
+                                  path != null ? path : ref);
                       } else {
                           extractor.setDataSource(ref);
                       }
                       int audioTrack = -1;
                       MediaFormat format = null;
-                      for (int i = 0; i < extractor.getTrackCount(); i++) {
+                      for (int i = 0;
+                              i < extractor.getTrackCount(); i++) {
                           MediaFormat candidate =
                                   extractor.getTrackFormat(i);
-                          String mime =
-                                  candidate.getString(MediaFormat.KEY_MIME);
-                          if (mime != null && mime.startsWith("audio/")) {
+                          String mime = candidate.getString(
+                                  MediaFormat.KEY_MIME);
+                          if (mime != null
+                                  && mime.startsWith("audio/")) {
                               audioTrack = i;
                               format = candidate;
                               break;
@@ -4562,16 +5004,19 @@ jobs:
                           throw new Exception("no audio track");
                       }
                       extractor.selectTrack(audioTrack);
-                      String mime = format.getString(MediaFormat.KEY_MIME);
+                      String mime = format.getString(
+                              MediaFormat.KEY_MIME);
                       // Ask for PCM16; still honour whatever the
                       // decoder actually outputs (see pcmEncoding).
                       try {
-                          format.setInteger(MediaFormat.KEY_PCM_ENCODING,
+                          format.setInteger(
+                                  MediaFormat.KEY_PCM_ENCODING,
                                   AudioFormat.ENCODING_PCM_16BIT);
                       } catch (Exception ignored) {}
-                      codec = MediaCodec.createDecoderByType(mime);
-                      codec.configure(format, null, null, 0);
-                      codec.start();
+                      // Configured AND started inside, with
+                      // fallbacks if a codec rejects the
+                      // fast-decode hints.
+                      codec = createFastDecoder(mime, format);
                       int inRate = format.containsKey(
                               MediaFormat.KEY_SAMPLE_RATE)
                               ? format.getInteger(
@@ -4585,100 +5030,162 @@ jobs:
                       int pcmEncoding = AudioFormat.ENCODING_PCM_16BIT;
                       long durationUs = format.containsKey(
                               MediaFormat.KEY_DURATION)
-                              ? format.getLong(MediaFormat.KEY_DURATION) : 0;
+                              ? format.getLong(
+                                      MediaFormat.KEY_DURATION) : 0;
                       if (durationUs <= 0 && durationSec > 0) {
                           durationUs = (long) (durationSec * 1000000);
                       }
-                      long estSamples = durationUs > 0
-                              ? durationUs * ALIGN_SAMPLE_RATE / 1000000L
-                              : (long) ALIGN_SAMPLE_RATE * 60;
-                      if (estSamples < ALIGN_SAMPLE_RATE) {
-                          estSamples = ALIGN_SAMPLE_RATE;
+                      if (durationUs > 0) {
+                          long estSamples = durationUs
+                                  * ALIGN_SAMPLE_RATE / 1000000L;
+                          estSamples = Math.max(ALIGN_SAMPLE_RATE,
+                                  Math.min(ALIGN_MAX_SAMPLES,
+                                          estSamples));
+                          run.plannedSamples.set(estSamples);
+                          if (estSamples + ALIGN_SAMPLE_RATE
+                                  > pcm.samples.length) {
+                              pcm.samples = Arrays.copyOf(
+                                      pcm.samples,
+                                      (int) Math.min(
+                                              ALIGN_MAX_SAMPLES,
+                                              estSamples
+                                                      + ALIGN_SAMPLE_RATE));
+                          }
                       }
-                      if (estSamples > ALIGN_MAX_SAMPLES) {
-                          estSamples = ALIGN_MAX_SAMPLES;
-                      }
-                      short[] pcm = new short[(int) Math.min(
-                              ALIGN_MAX_SAMPLES,
-                              estSamples + ALIGN_SAMPLE_RATE)];
+                      short[] buf = pcm.samples;
                       int count = 0;
                       MediaCodec.BufferInfo info =
                               new MediaCodec.BufferInfo();
                       boolean inputEos = false;
                       boolean outputEos = false;
                       // Streaming linear resampler, O(1) state.
-                      double step = inRate / (double) ALIGN_SAMPLE_RATE;
+                      double step = inRate
+                              / (double) ALIGN_SAMPLE_RATE;
                       double nextOut = 0;
                       long inIndex = -1;
                       short prevSample = 0;
                       short[] shortChunk = new short[8192];
                       float[] floatChunk = new float[8192];
-                      int lastDecodePercent = 1;
-                      long lastProgressMs = System.currentTimeMillis();
+                      long lastAdvanceMs =
+                              System.currentTimeMillis();
+                      int zeroSampleStreak = 0;
+                      int zeroOutputStreak = 0;
                       decodeLoop: while (!outputEos) {
                           if (isCancelled(gen)) {
                               throw new Exception("cancelled");
                           }
-                          if (System.currentTimeMillis() > deadlineMs) {
+                          if (System.currentTimeMillis()
+                                  > deadlineMs) {
                               break decodeLoop;
                           }
-                          boolean progressed = false;
-                          // Feed every input buffer the codec offers.
-                          while (!inputEos) {
-                              int inIdx = codec.dequeueInputBuffer(0);
+                          if (System.currentTimeMillis()
+                                  - lastAdvanceMs
+                                  > ALIGN_DECODE_STALL_MS) {
+                              throw new Exception(
+                                      "decoder stalled");
+                          }
+                          // Feed input buffers. The first dequeue
+                          // blocks briefly (5 ms) so the loop
+                          // never busy-spins; the rest drain what
+                          // is already offered.
+                          for (int fed = 0; fed < 4 && !inputEos;
+                                  fed++) {
+                              int inIdx = codec.dequeueInputBuffer(
+                                      fed == 0 ? 5000 : 0);
                               if (inIdx < 0) break;
                               ByteBuffer inBuf =
                                       codec.getInputBuffer(inIdx);
                               int size = inBuf != null
-                                      ? extractor.readSampleData(inBuf, 0)
+                                      ? extractor.readSampleData(
+                                              inBuf, 0)
                                       : -1;
                               if (size < 0) {
-                                  codec.queueInputBuffer(inIdx, 0, 0, 0,
+                                  codec.queueInputBuffer(inIdx, 0,
+                                          0, 0,
                                           MediaCodec
                                                   .BUFFER_FLAG_END_OF_STREAM);
                                   inputEos = true;
+                              } else if (size == 0) {
+                                  // Zero-size sample guard: skip
+                                  // it (advance), never re-read
+                                  // the same sample forever. A
+                                  // long streak means the stream
+                                  // is effectively over.
+                                  zeroSampleStreak += 1;
+                                  boolean advanced =
+                                          extractor.advance();
+                                  if (!advanced
+                                          || zeroSampleStreak > 200) {
+                                      codec.queueInputBuffer(inIdx,
+                                              0, 0, 0,
+                                              MediaCodec
+                                                      .BUFFER_FLAG_END_OF_STREAM);
+                                      inputEos = true;
+                                  } else {
+                                      codec.queueInputBuffer(inIdx,
+                                              0, 0,
+                                              extractor
+                                                      .getSampleTime(),
+                                              0);
+                                  }
                               } else {
-                                  codec.queueInputBuffer(inIdx, 0, size,
-                                          extractor.getSampleTime(), 0);
+                                  zeroSampleStreak = 0;
+                                  codec.queueInputBuffer(inIdx, 0,
+                                          size,
+                                          extractor.getSampleTime(),
+                                          0);
                                   extractor.advance();
                               }
-                              progressed = true;
                           }
-                          // Drain every output buffer available.
+                          // Drain output buffers (first dequeue
+                          // blocks briefly, like input).
+                          boolean firstOut = true;
                           while (true) {
-                              int outIdx =
-                                      codec.dequeueOutputBuffer(info, 0);
+                              int outIdx = codec
+                                      .dequeueOutputBuffer(info,
+                                              firstOut ? 5000 : 0);
+                              firstOut = false;
                               if (outIdx == MediaCodec
                                       .INFO_OUTPUT_FORMAT_CHANGED) {
                                   MediaFormat outFormat =
                                           codec.getOutputFormat();
                                   if (outFormat.containsKey(
-                                          MediaFormat.KEY_SAMPLE_RATE)) {
+                                          MediaFormat
+                                                  .KEY_SAMPLE_RATE)) {
                                       inRate = outFormat.getInteger(
-                                              MediaFormat.KEY_SAMPLE_RATE);
+                                              MediaFormat
+                                                      .KEY_SAMPLE_RATE);
                                       step = inRate
-                                              / (double) ALIGN_SAMPLE_RATE;
+                                              / (double)
+                                                      ALIGN_SAMPLE_RATE;
                                   }
                                   if (outFormat.containsKey(
-                                          MediaFormat.KEY_CHANNEL_COUNT)) {
-                                      channels = outFormat.getInteger(
-                                              MediaFormat.KEY_CHANNEL_COUNT);
+                                          MediaFormat
+                                                  .KEY_CHANNEL_COUNT)) {
+                                      channels = outFormat
+                                              .getInteger(
+                                                      MediaFormat
+                                                              .KEY_CHANNEL_COUNT);
                                   }
                                   if (outFormat.containsKey(
-                                          MediaFormat.KEY_PCM_ENCODING)) {
-                                      pcmEncoding = outFormat.getInteger(
-                                              MediaFormat.KEY_PCM_ENCODING);
+                                          MediaFormat
+                                                  .KEY_PCM_ENCODING)) {
+                                      pcmEncoding = outFormat
+                                              .getInteger(
+                                                      MediaFormat
+                                                              .KEY_PCM_ENCODING);
                                   }
-                                  progressed = true;
                                   continue;
                               }
                               if (outIdx < 0) break;
-                              progressed = true;
                               ByteBuffer outBuf =
                                       codec.getOutputBuffer(outIdx);
+                              int countBefore = count;
                               if (outBuf != null && info.size > 0) {
+                                  zeroOutputStreak = 0;
                                   int bytesPerSample = pcmEncoding
-                                          == AudioFormat.ENCODING_PCM_FLOAT
+                                          == AudioFormat
+                                                  .ENCODING_PCM_FLOAT
                                           ? 4
                                           : pcmEncoding
                                                   == AudioFormat
@@ -4687,46 +5194,58 @@ jobs:
                                                   : pcmEncoding
                                                           == AudioFormat
                                                                   .ENCODING_PCM_8BIT
-                                                                  ? 1 : 2;
+                                                                  ? 1
+                                                                  : 2;
                                   int ch = Math.max(1, channels);
                                   int frames = info.size
                                           / (bytesPerSample * ch);
                                   // Bulk-copy the buffer once; the
-                                  // frame loop then reads primitive
-                                  // arrays, never ByteBuffer getters.
+                                  // frame loop then reads
+                                  // primitive arrays, never
+                                  // ByteBuffer getters.
                                   if (pcmEncoding
                                           == AudioFormat
                                                   .ENCODING_PCM_16BIT) {
-                                      if (shortChunk.length < frames * ch) {
-                                          shortChunk =
-                                                  new short[frames * ch];
+                                      if (shortChunk.length
+                                              < frames * ch) {
+                                          shortChunk = new short[
+                                                  frames * ch];
                                       }
-                                      ByteBuffer view = outBuf.duplicate();
+                                      ByteBuffer view =
+                                              outBuf.duplicate();
                                       view.position(info.offset);
                                       view.limit(info.offset
                                               + frames * ch * 2);
-                                      view.order(ByteOrder.LITTLE_ENDIAN);
-                                      view.asShortBuffer().get(shortChunk,
-                                              0, frames * ch);
+                                      view.order(
+                                              ByteOrder.LITTLE_ENDIAN);
+                                      view.asShortBuffer().get(
+                                              shortChunk, 0,
+                                              frames * ch);
                                   } else if (pcmEncoding
                                           == AudioFormat
                                                   .ENCODING_PCM_FLOAT) {
-                                      if (floatChunk.length < frames * ch) {
-                                          floatChunk =
-                                                  new float[frames * ch];
+                                      if (floatChunk.length
+                                              < frames * ch) {
+                                          floatChunk = new float[
+                                                  frames * ch];
                                       }
-                                      ByteBuffer view = outBuf.duplicate();
+                                      ByteBuffer view =
+                                              outBuf.duplicate();
                                       view.position(info.offset);
                                       view.limit(info.offset
                                               + frames * ch * 4);
-                                      view.order(ByteOrder.LITTLE_ENDIAN);
-                                      view.asFloatBuffer().get(floatChunk,
-                                              0, frames * ch);
+                                      view.order(
+                                              ByteOrder.LITTLE_ENDIAN);
+                                      view.asFloatBuffer().get(
+                                              floatChunk, 0,
+                                              frames * ch);
                                   } else {
-                                      outBuf.order(ByteOrder.LITTLE_ENDIAN);
+                                      outBuf.order(
+                                              ByteOrder.LITTLE_ENDIAN);
                                   }
                                   boolean full = false;
-                                  for (int f = 0; f < frames && !full; f++) {
+                                  for (int f = 0;
+                                          f < frames && !full; f++) {
                                       int monoInt;
                                       if (pcmEncoding
                                               == AudioFormat
@@ -4734,12 +5253,15 @@ jobs:
                                           if (ch == 1) {
                                               monoInt = shortChunk[f];
                                           } else if (ch == 2) {
-                                              monoInt = (shortChunk[f * 2]
-                                                      + shortChunk[f * 2 + 1])
+                                              monoInt = (shortChunk[
+                                                      f * 2]
+                                                      + shortChunk[
+                                                              f * 2 + 1])
                                                       >> 1;
                                           } else {
                                               int sum = 0;
-                                              for (int c = 0; c < ch; c++) {
+                                              for (int c = 0; c < ch;
+                                                      c++) {
                                                   sum += shortChunk[
                                                           f * ch + c];
                                               }
@@ -4749,8 +5271,10 @@ jobs:
                                               == AudioFormat
                                                       .ENCODING_PCM_FLOAT) {
                                           float sum = 0;
-                                          for (int c = 0; c < ch; c++) {
-                                              sum += floatChunk[f * ch + c];
+                                          for (int c = 0; c < ch;
+                                                  c++) {
+                                              sum += floatChunk[
+                                                      f * ch + c];
                                           }
                                           float v = sum / ch;
                                           if (v > 1f) v = 1f;
@@ -4758,18 +5282,22 @@ jobs:
                                           monoInt = (int) (v * 32767f);
                                       } else {
                                           long sum = 0;
-                                          for (int c = 0; c < ch; c++) {
+                                          for (int c = 0; c < ch;
+                                                  c++) {
                                               int pos = info.offset
                                                       + (f * ch + c)
                                                               * bytesPerSample;
                                               if (pcmEncoding
                                                       == AudioFormat
                                                               .ENCODING_PCM_32BIT) {
-                                                  sum += outBuf.getInt(pos)
+                                                  sum += outBuf
+                                                          .getInt(pos)
                                                           >> 16;
                                               } else {
-                                                  sum += ((outBuf.get(pos)
-                                                          & 0xff) - 128) << 8;
+                                                  sum += ((outBuf
+                                                          .get(pos)
+                                                          & 0xff)
+                                                          - 128) << 8;
                                               }
                                           }
                                           monoInt = (int) (sum / ch);
@@ -4784,38 +5312,64 @@ jobs:
                                           } else {
                                               double frac = nextOut
                                                       - (inIndex - 1);
-                                              value = prevSample * (1 - frac)
+                                              value = prevSample
+                                                      * (1 - frac)
                                                       + mono * frac;
                                           }
-                                          if (count >= pcm.length) {
-                                              if (pcm.length
+                                          if (count >= buf.length) {
+                                              if (buf.length
                                                       >= ALIGN_MAX_SAMPLES) {
                                                   full = true;
                                                   break;
                                               }
-                                              pcm = Arrays.copyOf(pcm,
+                                              buf = Arrays.copyOf(buf,
                                                       Math.min(
                                                               ALIGN_MAX_SAMPLES,
                                                               Math.max(
-                                                                      pcm.length
+                                                                      buf.length
                                                                               * 2,
                                                                       count
                                                                               + ALIGN_SAMPLE_RATE)));
+                                              pcm.samples = buf;
                                           }
-                                          pcm[count++] = (short) value;
+                                          buf[count++] = (short) value;
                                           nextOut += step;
                                       }
                                       prevSample = mono;
                                   }
                                   if (full) outputEos = true;
-                                  int percent = 1 + (int) Math.min(7,
-                                          count * 7L / estSamples);
-                                  if (percent != lastDecodePercent) {
-                                      lastDecodePercent = percent;
-                                      emitProgress(percent, "align");
+                              } else if (info.size == 0
+                                      && (info.flags
+                                              & MediaCodec
+                                                      .BUFFER_FLAG_END_OF_STREAM)
+                                              == 0) {
+                                  // Zero-size output guard: not
+                                  // progress (the PCM watchdog
+                                  // decides), and a long streak
+                                  // waits briefly instead of
+                                  // spinning.
+                                  zeroOutputStreak += 1;
+                                  if (zeroOutputStreak > 50) {
+                                      zeroOutputStreak = 0;
+                                      try { Thread.sleep(5); }
+                                      catch (InterruptedException
+                                              ie) {
+                                          throw new Exception(
+                                                  "cancelled");
+                                      }
                                   }
                               }
-                              codec.releaseOutputBuffer(outIdx, false);
+                              codec.releaseOutputBuffer(outIdx,
+                                      false);
+                              if (count != countBefore) {
+                                  // Publish + honest progress +
+                                  // watchdog feed: ONLY actual
+                                  // PCM growth counts.
+                                  pcm.publish(count);
+                                  run.decodeAdvanced();
+                                  lastAdvanceMs = System
+                                          .currentTimeMillis();
+                              }
                               if ((info.flags
                                       & MediaCodec
                                               .BUFFER_FLAG_END_OF_STREAM)
@@ -4825,30 +5379,12 @@ jobs:
                                   break;
                               }
                           }
-                          if (progressed) {
-                              lastProgressMs = System.currentTimeMillis();
-                          } else {
-                              // Nothing moved: brief wait, then the
-                              // watchdog. A decoder that never
-                              // signals EOS (or wedges) must fail
-                              // visibly, never spin behind a banner.
-                              if (System.currentTimeMillis()
-                                      - lastProgressMs > 10000) {
-                                  throw new Exception("decoder stalled");
-                              }
-                              try { Thread.sleep(2); }
-                              catch (InterruptedException ie) {
-                                  throw new Exception("cancelled");
-                              }
-                          }
                       }
-                      Pcm result = new Pcm();
-                      result.samples = pcm;
-                      result.count = count;
-                      return result;
+                      pcm.publish(count);
                   } finally {
                       if (codec != null) {
-                          try { codec.stop(); } catch (Exception ignored) {}
+                          try { codec.stop(); }
+                          catch (Exception ignored) {}
                           try { codec.release(); }
                           catch (Exception ignored) {}
                       }
