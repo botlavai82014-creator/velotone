@@ -1241,6 +1241,7 @@ jobs:
               public static final String ACTION_PREVIOUS = "com.velotone.playback.PREVIOUS";
               public static final String ACTION_MEDIA_BUTTON = "com.velotone.playback.MEDIA_BUTTON";
               public static final String ACTION_DISMISSED = "com.velotone.playback.DISMISSED";
+              public static final String ACTION_STOP = "com.velotone.playback.STOP";
               private static final int[] EQ_FREQS_HZ = {60, 230, 910, 3600, 14000};
 
               private static final Object LOCK = new Object();
@@ -1345,6 +1346,11 @@ jobs:
                       synchronized (LOCK) {
                           if (active && (isPlayerPlayingLocked() || wantPlay)) {
                               persistMirrorLocked(true);
+                              // V20: keep the Samsung media panel's
+                              // state/position fresh even with no
+                              // JS alive (stale panel = dead panel).
+                              updateSessionLocked();
+                              postNotificationLocked(null);
                               persistHandler.postDelayed(this, 5000);
                           }
                       }
@@ -1355,6 +1361,13 @@ jobs:
               // only while this is fresh; otherwise they apply
               // natively at once — a tap never lands on a dead owner.
               private static long lastJsContactMs = 0;
+              // V20 dead-panel root cause: ONLY a newly registered
+              // WebView generation is "alive". A zombie JS poll
+              // after Recents removal kept lastJsContactMs fresh
+              // and cleared taskRemoved, so panel taps queued to a
+              // dead WebView forever. Contact alone no longer
+              // resurrects anything; registration does.
+              private static boolean jsGenerationAlive = false;
               private static final long JS_ALIVE_WINDOW_MS = 4000;
               // Bumped every time a new WebView/plugin generation
               // registers: a stale generation's destroy can no longer
@@ -1493,7 +1506,14 @@ jobs:
               public static void updateMirrorPosition(double positionSec, boolean isPlaying, long updatedAtMs) {
                   synchronized (LOCK) {
                       noteJsContactLocked();
-                      if (active) return;
+                      if (active) {
+                          long nowActive = System.currentTimeMillis();
+                          if (nowActive - lastSessionPushMs > 900) {
+                              lastSessionPushMs = nowActive;
+                              updateSessionLocked();
+                          }
+                          return;
+                      }
                       mirrorPositionSec = Math.max(0, positionSec);
                       mirrorIsPlaying = isPlaying;
                       mirrorUpdatedAtMs = updatedAtMs > 0 ? updatedAtMs : System.currentTimeMillis();
@@ -1522,15 +1542,18 @@ jobs:
               // ---- single-owner helpers (2026-12-12) -------------------------------
 
               private static void noteJsContactLocked() {
+                  // Timestamp only. It must NOT clear taskRemoved:
+                  // a dying WebView can keep polling briefly after
+                  // Recents removal, and that zombie contact is
+                  // exactly what routed panel taps to dead JS in
+                  // v19. Only registerWebPlugin (a genuinely new
+                  // generation) clears taskRemoved.
                   lastJsContactMs = System.currentTimeMillis();
-                  // A live JS layer means the task/UI generation is
-                  // back: the stale task-removed flag from a previous
-                  // generation must not poison later decisions.
-                  taskRemoved = false;
               }
 
               private static boolean webAliveLocked() {
-                  return lastJsContactMs > 0
+                  return jsGenerationAlive && !taskRemoved
+                          && lastJsContactMs > 0
                           && System.currentTimeMillis() - lastJsContactMs < JS_ALIVE_WINDOW_MS;
               }
 
@@ -1541,6 +1564,8 @@ jobs:
                       webGeneration += 1;
                       commandListenerOwner = owner;
                       commandListener = listener;
+                      jsGenerationAlive = true;
+                      taskRemoved = false;
                       noteJsContactLocked();
                       return webGeneration;
                   }
@@ -1555,6 +1580,7 @@ jobs:
                       if (commandListenerOwner == owner) {
                           commandListenerOwner = null;
                           commandListener = null;
+                          jsGenerationAlive = false;
                           lastJsContactMs = 0;
                       }
                   }
@@ -1617,33 +1643,39 @@ jobs:
 
               /** The one routing rule for every transport command
                *  (notification buttons, media session callbacks,
-               *  media buttons, resumption play):
-               *    engine playing       -> apply natively at once
-               *    web layer alive      -> forward to JS (it owns
-               *                            the actual audio element)
-               *    nobody alive         -> take over from the mirror
-               *                            (or its persisted copy) and
-               *                            apply natively
-               *  There is no fourth state, so a tap cannot fall
-               *  between owners — the disconnect class is closed. */
+               *  media buttons, resumption play) — V20 NATIVE-FIRST:
+               *    engine active        -> apply natively at once
+               *    mirror/persisted     -> take over natively and
+               *                            apply (JS alive or not:
+               *                            the native player plays
+               *                            the same queue, and JS
+               *                            adopts its state on the
+               *                            next poll)
+               *    no native queue      -> forward to genuinely
+               *                            live JS (session-only
+               *                            song the engine cannot
+               *                            play)
+               *  V19 forwarded to "alive" JS first; after Recents
+               *  removal a zombie WebView still looked alive, so
+               *  taps queued to dead JS and the panel was dead
+               *  while music played on, unstoppable. Native-first
+               *  closes that class: a tap always lands on the
+               *  player that is actually making sound. */
               private static void routeTransportLocked(String message, long seekMs) {
                   if (message == null) return;
                   if (active) {
                       handleShadeCommand(appContext, message, seekMs);
                       return;
                   }
-                  if (webAliveLocked()) {
-                      queueCommandLocked(message, seekMs);
-                      return;
-                  }
                   if (index < 0 || index >= queue.size()) {
                       loadPersistedMirrorLocked();
                   }
-                  if (ensureTakeover(appContext)) {
+                  if (index >= 0 && index < queue.size()
+                          && ensureTakeover(appContext)) {
                       handleShadeCommand(appContext, message, seekMs);
-                  } else if (commandListener != null) {
-                      // Session-only song the engine cannot play:
-                      // queue for JS instead of dropping the tap.
+                      return;
+                  }
+                  if (webAliveLocked() && commandListener != null) {
                       queueCommandLocked(message, seekMs);
                   }
               }
@@ -1772,7 +1804,14 @@ jobs:
                       } else {
                           appContext.startService(intent);
                       }
-                  } catch (Exception ignored) {}
+                  } catch (Exception ex) {
+                      // Never silent: a failed FGS start leaves a
+                      // plain notification; explicit play / panel
+                      // taps retry ensureServiceLocked (media
+                      // starts are FGS-exempt), and commands stay
+                      // native either way.
+                      Log.w(TAG, "startForegroundService failed", ex);
+                  }
               }
 
               /** PlaybackService created (started or bound — including
@@ -1839,7 +1878,21 @@ jobs:
                           // even with no mirror (headset tap on a
                           // fresh install). Fallback notification,
                           // then stop cleanly if nothing to play.
-                          if (!startForegroundLocked(service)
+                          boolean startedForeground =
+                                  startForegroundLocked(service);
+                          if (startedForeground && hasMirrorOrActive()) {
+                              boolean playingNow = active
+                                      ? (isPlayerPlayingLocked() || wantPlay)
+                                      : mirrorIsPlaying;
+                              if (!playingNow && !notificationDismissed) {
+                                  // Paused: detach from foreground
+                                  // so the panel is dismissible
+                                  // like other players (v19 kept
+                                  // it ongoing forever).
+                                  detachForegroundLocked(service);
+                              }
+                          }
+                          if (!startedForeground
                                   || !hasMirrorOrActive()) {
                               try {
                                   service.stopForeground(true);
@@ -2149,6 +2202,13 @@ jobs:
                   synchronized (LOCK) {
                       try {
                           taskRemoved = true;
+                          // The WebView generation is gone with the
+                          // task: mark JS dead NOW so no panel tap
+                          // can route to it (v20 dead-panel fix).
+                          jsGenerationAlive = false;
+                          commandListener = null;
+                          commandListenerOwner = null;
+                          lastJsContactMs = 0;
                           if (service != null) {
                               appContext = service.getApplicationContext();
                           }
@@ -2167,40 +2227,30 @@ jobs:
               }
 
               /**
-               * The user dismissed the media notification (deleteIntent).
-               * While playing, the controls are re-posted — dismissal must
-               * not strand playing music without controls. While paused,
-               * the services end at once (no zombie foreground service);
-               * if the task is also gone, the process releases completely.
-               * If the UI is still alive the process stays, and the web
-               * layer learns of the dismissal (getState dismissed=true) so
-               * its heartbeat never re-posts the notification behind the
-               * user's back; the next explicit play clears the flag.
+               * The user dismissed the media notification
+               * (deleteIntent) or tapped Stop. V20: dismissal
+               * ALWAYS stops playback and removes the panel, like
+               * other players — v19 re-posted it while playing, so
+               * after Recents removal the music could not be
+               * stopped at all. If the task is also gone this is
+               * the three-condition complete shutdown; if the task
+               * is present the service ends but the persisted
+               * mirror stays for media-output resumption and the
+               * live UI keeps its song (explicit play re-posts).
                */
               private static void handleDismissedLocked(Context context) {
                   if (context != null) {
                       appContext = context.getApplicationContext();
                   }
-                  boolean playing = active
-                          ? (isPlayerPlayingLocked() || wantPlay)
-                          : mirrorIsPlaying;
-                  if (playing) {
-                      notificationDismissed = false;
-                      postNotificationLocked(null);
-                      return;
-                  }
                   notificationDismissed = true;
+                  if (active) {
+                      mirrorPositionSec = currentPositionLocked();
+                      mirrorUpdatedAtMs = System.currentTimeMillis();
+                  }
                   if (taskRemoved) {
                       shutdownAndReleaseLocked();
                       return;
                   }
-                  // Paused, task still present: end the service so
-                  // nothing runs in the background, but KEEP the
-                  // (persisted) mirror — it is what media resumption
-                  // restarts from later, and the live UI (if any)
-                  // still shows this song. The session is released
-                  // by the service's own destroy, never torn down
-                  // from under a live panel.
                   releasePlayerLocked();
                   unregisterNoisyReceiverLocked();
                   abandonFocusLocked();
@@ -2208,6 +2258,7 @@ jobs:
                   wantPlay = false;
                   mirrorIsPlaying = false;
                   persistMirrorLocked(true);
+                  updateSessionLocked();
                   if (appContext != null) {
                       NotificationManager manager = (NotificationManager)
                               appContext.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -2272,15 +2323,26 @@ jobs:
                           appContext = context.getApplicationContext();
                       }
                       if (!active) {
-                          // Not the engine's song right now: forward to
-                          // the live web layer, or take over and apply
-                          // natively — the single routing rule.
-                          if (!"music-controls-destroy".equals(message)
-                                  && webAliveLocked()) {
-                              queueCommandLocked(message, seekMs);
+                          // Native-first (v20): take over from the
+                          // mirror/persisted copy and apply here;
+                          // forward to JS only when the engine has
+                          // no queue to play (session-only song).
+                          if ("music-controls-destroy".equals(message)) {
+                              stopAndClear(appContext);
                               return true;
                           }
-                          if (!ensureTakeover(appContext)) return false;
+                          if (index < 0 || index >= queue.size()) {
+                              loadPersistedMirrorLocked();
+                          }
+                          if (index < 0 || index >= queue.size()
+                                  || !ensureTakeover(appContext)) {
+                              if (webAliveLocked()
+                                      && commandListener != null) {
+                                  queueCommandLocked(message, seekMs);
+                                  return true;
+                              }
+                              return false;
+                          }
                       }
                       try {
                           if ("music-controls-play".equals(message)) {
@@ -2317,50 +2379,43 @@ jobs:
                   }
               }
 
-              /** Notification-action / media-button intents (PlaybackReceiver). */
+              /** Notification-action / media-button intents
+               *  (PlaybackReceiver). Native-first (v20): dismiss/
+               *  stop always stop here; transport takes over
+               *  natively whenever a queue exists, JS alive or
+               *  not — a panel tap can never queue to a dead
+               *  WebView again. JS forwarding remains only for a
+               *  session-only song with no native queue. */
               public static void handleReceiverAction(Context context, String action, Intent intent) {
                   synchronized (LOCK) {
                       if (context != null) {
                           appContext = context.getApplicationContext();
                       }
-                      if (ACTION_DISMISSED.equals(action)) {
+                      if (ACTION_DISMISSED.equals(action)
+                              || ACTION_STOP.equals(action)) {
                           handleDismissedLocked(context);
                           return;
                       }
-                      if (!active && !ACTION_DISMISSED.equals(action)) {
-                          // Web layer alive and playing: the tap is
-                          // forwarded to it (it owns the audio element);
-                          // the engine must not start a second copy.
-                          String forward = null;
-                          if (ACTION_PLAY.equals(action)) forward = "music-controls-play";
-                          else if (ACTION_PAUSE.equals(action)) forward = "music-controls-pause";
-                          else if (ACTION_NEXT.equals(action)) forward = "music-controls-next";
-                          else if (ACTION_PREVIOUS.equals(action)) forward = "music-controls-previous";
-                          else if (ACTION_MEDIA_BUTTON.equals(action) && intent != null) {
-                              KeyEvent early = (KeyEvent) intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
-                              if (early != null && early.getAction() == KeyEvent.ACTION_DOWN) {
-                                  int code = early.getKeyCode();
-                                  if (code == KeyEvent.KEYCODE_MEDIA_PLAY) forward = "music-controls-play";
-                                  else if (code == KeyEvent.KEYCODE_MEDIA_PAUSE
-                                          || code == KeyEvent.KEYCODE_MEDIA_STOP) forward = "music-controls-pause";
-                                  else if (code == KeyEvent.KEYCODE_MEDIA_NEXT) forward = "music-controls-next";
-                                  else if (code == KeyEvent.KEYCODE_MEDIA_PREVIOUS) forward = "music-controls-previous";
-                                  else if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
-                                          || code == KeyEvent.KEYCODE_HEADSETHOOK) forward = "music-controls-toggle-play-pause";
-                              }
+                      if (!active) {
+                          if (index < 0 || index >= queue.size()) {
+                              loadPersistedMirrorLocked();
                           }
-                          if (forward != null && webAliveLocked()) {
-                              queueCommandLocked(forward, -1);
+                          if (index < 0 || index >= queue.size()
+                                  || !ensureTakeover(context)) {
+                              String forward = null;
+                              if (ACTION_PLAY.equals(action)) forward = "music-controls-play";
+                              else if (ACTION_PAUSE.equals(action)) forward = "music-controls-pause";
+                              else if (ACTION_NEXT.equals(action)) forward = "music-controls-next";
+                              else if (ACTION_PREVIOUS.equals(action)) forward = "music-controls-previous";
+                              if (forward != null && webAliveLocked()
+                                      && commandListener != null) {
+                                  queueCommandLocked(forward, -1);
+                              }
                               return;
                           }
-                          // Nobody alive: rebuild from the mirror (or
-                          // its persisted copy), then apply the tap.
-                          if (!ensureTakeover(context)) return;
                       }
                       try {
-                          if (ACTION_DISMISSED.equals(action)) {
-                              handleDismissedLocked(context);
-                          } else if (ACTION_PLAY.equals(action)) {
+                          if (ACTION_PLAY.equals(action)) {
                               playLocked();
                           } else if (ACTION_PAUSE.equals(action)) {
                               pauseLocked();
@@ -2968,6 +3023,12 @@ jobs:
                       session = new MediaSession(appContext, "VeloTonePlayback");
                       session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
                               | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
+                      // Dedicated callback thread (v20): panel
+                      // taps never wait on a busy main thread
+                      // (WebView teardown / cover decode).
+                      android.os.HandlerThread sessionThread =
+                              new android.os.HandlerThread("VeloToneSession");
+                      sessionThread.start();
                       session.setCallback(new MediaSession.Callback() {
                           @Override public void onPlay() {
                               // Also the RESUMPTION entry point: SystemUI's
@@ -3005,7 +3066,7 @@ jobs:
                                   routeTransportLocked("music-controls-play", -1);
                               }
                           }
-                      });
+                      }, new android.os.Handler(sessionThread.getLooper()));
                       Intent mediaButton = new Intent(appContext, MediaButtonReceiver.class);
                       mediaButton.setAction(Intent.ACTION_MEDIA_BUTTON);
                       PendingIntent pending = PendingIntent.getBroadcast(appContext, 7825, mediaButton,
@@ -3105,7 +3166,12 @@ jobs:
                           .setSmallIcon(playing
                                   ? android.R.drawable.ic_media_pause
                                   : android.R.drawable.ic_media_play)
-                          .setOngoing(true)
+                          // Ongoing ONLY while playing (v20):
+                          // paused panel is dismissible like
+                          // other players; v19 kept it ongoing
+                          // forever, so it could not be swiped
+                          // away and music could not be stopped.
+                          .setOngoing(playing)
                           .setOnlyAlertOnce(true)
                           .setVisibility(Notification.VISIBILITY_PUBLIC)
                           .setShowWhen(false);
@@ -3133,6 +3199,9 @@ jobs:
                   builder.addAction(new Notification.Action.Builder(
                           android.R.drawable.ic_media_next, "Next",
                           actionIntentLocked(ACTION_NEXT, 7829)).build());
+                  builder.addAction(new Notification.Action.Builder(
+                          android.R.drawable.ic_menu_close_clear_cancel, "Stop",
+                          actionIntentLocked(ACTION_STOP, 7831)).build());
                   Notification.MediaStyle style = new Notification.MediaStyle()
                           .setShowActionsInCompactView(0, 1, 2);
                   if (session != null) {
@@ -3175,8 +3244,14 @@ jobs:
                       }
                       Notification notification = buildNotificationLocked();
                       if (notification == null) return;
-                      if (serviceRef != null) {
-                          startForegroundLocked(serviceRef);
+                      if (serviceRef != null && serviceStarted) {
+                          if (playingNow) {
+                              startForegroundLocked(serviceRef);
+                          } else {
+                              // Paused: detach from foreground,
+                              // keep the (dismissible) panel.
+                              detachForegroundLocked(serviceRef);
+                          }
                           return;
                       }
                       if (serviceContext instanceof Service) {
@@ -3191,6 +3266,30 @@ jobs:
                   } catch (Exception ex) {
                       Log.w(TAG, "post notification failed", ex);
                   }
+              }
+
+              /** Detaches the service from foreground while KEEPING
+               *  the notification posted (paused, dismissible).
+               *  Playing re-attaches via startForegroundLocked. */
+              private static void detachForegroundLocked(Service service) {
+                  try {
+                      if (Build.VERSION.SDK_INT >= 24) {
+                          service.stopForeground(
+                                  Service.STOP_FOREGROUND_DETACH);
+                      } else {
+                          service.stopForeground(false);
+                      }
+                  } catch (Exception ignored) {}
+                  try {
+                      Notification notification = buildNotificationLocked();
+                      NotificationManager manager = (NotificationManager)
+                              appContext.getSystemService(
+                                      Context.NOTIFICATION_SERVICE);
+                      if (manager != null && notification != null
+                              && !notificationDismissed) {
+                          manager.notify(NOTIFICATION_ID, notification);
+                      }
+                  } catch (Exception ignored) {}
               }
 
               private static boolean startForegroundLocked(Service service) {
@@ -3844,6 +3943,13 @@ jobs:
               // un-cancelled by the next call (or cancel the wrong
               // job) and run forever behind the banner.
               private final AtomicInteger generation = new AtomicInteger(0);
+              // V20: downloads get their OWN generation. The shared
+              // one let a stalled alignment's cancel kill a model
+              // download the user had just tapped (dead install
+              // button when switching back to Small), and a
+              // download start cancel a running alignment.
+              private final AtomicInteger downloadGeneration =
+                      new AtomicInteger(0);
               // Cleanup watcher for a run whose native thread
               // outlived its bounded join (stuck recognizer):
               // releaseModels joins it before closing models, so
@@ -3852,6 +3958,10 @@ jobs:
 
               private boolean isCancelled(int gen) {
                   return gen != generation.get();
+              }
+
+              private boolean isDownloadCancelled(int gen) {
+                  return gen != downloadGeneration.get();
               }
 
               private File modelsRoot() {
@@ -3894,7 +4004,7 @@ jobs:
               @PluginMethod
               public void downloadModels(PluginCall call) {
                   final JSArray packs = call.getArray("packs", new JSArray());
-                  final int gen = generation.incrementAndGet();
+                  final int gen = downloadGeneration.incrementAndGet();
                   downloadExecutor.execute(new Runnable() {
                       @Override
                       public void run() {
@@ -4072,7 +4182,7 @@ jobs:
                                           start, end, gen, downloaded,
                                           doneBase, totalBytes, lastEmit);
                               } catch (Exception ex) {
-                                  if (isCancelled(gen)
+                                  if (isDownloadCancelled(gen)
                                           || "cancelled".equals(
                                                   ex.getMessage())) {
                                       cancelled.set(true);
@@ -4087,7 +4197,7 @@ jobs:
                   }
                   latch.await();
                   pool.shutdownNow();
-                  if (cancelled.get() || isCancelled(gen)) return -1;
+                  if (cancelled.get() || isDownloadCancelled(gen)) return -1;
                   if (failure.get() != null) throw failure.get();
                   // Assemble parts in order (256 KiB buffer).
                   File assembled = new File(root, kind + ".assembled");
@@ -4136,7 +4246,7 @@ jobs:
                   long want = end - start + 1;
                   Exception lastError = null;
                   for (int attempt = 0; attempt < 4; attempt++) {
-                      if (isCancelled(gen)) {
+                      if (isDownloadCancelled(gen)) {
                           throw new Exception("cancelled");
                       }
                       long existing = part.exists() ? part.length() : 0;
@@ -4168,7 +4278,7 @@ jobs:
                                   && (n = in.read(buffer, 0,
                                           (int) Math.min(buffer.length,
                                                   want - got))) >= 0) {
-                              if (isCancelled(gen)) {
+                              if (isDownloadCancelled(gen)) {
                                   throw new Exception("cancelled");
                               }
                               out.write(buffer, 0, n);
@@ -4276,7 +4386,7 @@ jobs:
                   int n;
                   long lastEmit = 0;
                   while ((n = in.read(buffer)) >= 0) {
-                      if (isCancelled(gen)) {
+                      if (isDownloadCancelled(gen)) {
                           out.close();
                           in.close();
                           conn.disconnect();
@@ -4329,7 +4439,7 @@ jobs:
                       byte[] buffer = new byte[262144];
                       int n;
                       while ((n = in.read(buffer)) >= 0) {
-                          if (isCancelled(gen)) {
+                          if (isDownloadCancelled(gen)) {
                               in.close();
                               out.close();
                               throw new Exception("cancelled");
@@ -4379,7 +4489,7 @@ jobs:
                   ZipEntry entry;
                   byte[] buffer = new byte[65536];
                   while ((entry = zin.getNextEntry()) != null) {
-                      if (isCancelled(gen)) {
+                      if (isDownloadCancelled(gen)) {
                           zin.close();
                           throw new Exception("cancelled");
                       }
@@ -4583,6 +4693,18 @@ jobs:
 
               @PluginMethod
               public void cancelWork(PluginCall call) {
+                  // Lyrics closed / app hidden: cancel BOTH kinds
+                  // of work (zero AI pressure rule).
+                  generation.incrementAndGet();
+                  downloadGeneration.incrementAndGet();
+                  call.resolve();
+              }
+
+              /** V20: cancel ONLY the alignment run (JS stall
+               *  watchdog / failure cleanup) — never a model
+               *  download in flight. */
+              @PluginMethod
+              public void cancelAlignWork(PluginCall call) {
                   generation.incrementAndGet();
                   call.resolve();
               }
@@ -5012,10 +5134,15 @@ jobs:
                       final JSONArray largeLines = largeOptions != null
                               ? largeOptions.optJSONArray("lines") : null;
                       final int largeGen = generation.incrementAndGet();
+                      // timeoutMs<=0 = NO deadline (owner standing
+                      // order: progressing matching never cancels
+                      // at any fixed cap).
                       alignLarge(call, ref, largeLines, largeDuration,
                               largeGen,
-                              System.currentTimeMillis()
-                                      + Math.max(5000, largeTimeout));
+                              largeTimeout > 0
+                                      ? System.currentTimeMillis()
+                                              + Math.max(5000, largeTimeout)
+                                      : Long.MAX_VALUE / 2);
                       return;
                   }
                   final JSArray grammar = call.getArray("grammar", null);
@@ -5025,8 +5152,10 @@ jobs:
                   final double durationSec = options != null
                           ? options.optDouble("durationSec", 0) : 0;
                   final int gen = generation.incrementAndGet();
-                  final long deadlineMs = System.currentTimeMillis()
-                          + Math.max(5000, timeoutMs);
+                  final long deadlineMs = timeoutMs > 0
+                          ? System.currentTimeMillis()
+                                  + Math.max(5000, timeoutMs)
+                          : Long.MAX_VALUE / 2;
                   alignExecutor.execute(new Runnable() {
                       @Override
                       public void run() {
@@ -6142,6 +6271,48 @@ jobs:
                   alignExecutor.execute(new Runnable() {
                       @Override public void run() {
                           backgroundPriority();
+                          // V20 heartbeat: ONNX session load and
+                          // each inference window emit NO progress
+                          // while they compute — the JS watchdog
+                          // read that silence as a stall and killed
+                          // Large matching at 36-37% / 56% on
+                          // device. This thread reports the current
+                          // percent/stage every second for the whole
+                          // run, so silence now truly means wedged.
+                          final AtomicInteger hbDecode =
+                                  new AtomicInteger(0);
+                          final AtomicInteger hbRecognize =
+                                  new AtomicInteger(0);
+                          final AtomicBoolean hbDone =
+                                  new AtomicBoolean(false);
+                          Thread heartbeat = new Thread(new Runnable() {
+                              @Override public void run() {
+                                  while (!hbDone.get()
+                                          && !isCancelled(gen)) {
+                                      try {
+                                          Thread.sleep(1000);
+                                      } catch (InterruptedException e) {
+                                          return;
+                                      }
+                                      if (hbDone.get()
+                                              || isCancelled(gen)) {
+                                          return;
+                                      }
+                                      int dec = hbDecode.get();
+                                      int rec = hbRecognize.get();
+                                      int pct = (int) Math.min(99,
+                                              dec * 0.35 + rec * 0.65);
+                                      emitAlignProgress(pct,
+                                              rec > 0 ? "recognize"
+                                                      : dec > 0
+                                                              ? "decode"
+                                                              : "prepare",
+                                              dec, rec, null, true);
+                                  }
+                              }
+                          });
+                          heartbeat.setDaemon(true);
+                          heartbeat.start();
                           try {
                               // Parse lines + words.
                               List<LargeWord> words =
@@ -6223,12 +6394,15 @@ jobs:
                                               * i / words.size();
                                   }
                               }
+                              hbDecode.set(100);
                               OrtSession session = getLargeSession();
-                              // Progressive parts: ~60 s each, so a
-                              // 5-6 minute song is 5-6 parts.
+                              // Progressive parts: ~18 s windows
+                              // (v20; was ~60 s) so deposits land
+                              // often and no single inference is a
+                              // long silent stretch. A 5-6 minute
+                              // song is ~17-20 parts.
                               int partCount = (int) Math.max(1,
-                                      Math.min(6, Math.ceil(
-                                              songSec / 60.0)));
+                                      Math.ceil(songSec / 18.0));
                               JSONArray allWords = new JSONArray();
                               boolean complete = true;
                               for (int part = 0; part < partCount;
@@ -6270,6 +6444,7 @@ jobs:
                                       // Deposit this part at once.
                                       int percent = (int) Math.min(99,
                                               (part + 1) * 100 / partCount);
+                                      hbRecognize.set(percent);
                                       emitAlignProgress(percent,
                                               "recognize", 100, percent,
                                               partResult, false);
@@ -6283,6 +6458,9 @@ jobs:
                           } catch (Exception ex) {
                               call.reject("Alignment failed: "
                                       + ex.getMessage());
+                          } finally {
+                              hbDone.set(true);
+                              heartbeat.interrupt();
                           }
                       }
                   });
@@ -6467,7 +6645,7 @@ jobs:
                       if (wordStart[w] < 0 || wordFrames[w] == 0) continue;
                       double conf = Math.exp(
                               wordLogSum[w] / wordFrames[w]);
-                      conf = Math.max(0.05, Math.min(0.99, conf));
+                      conf = Math.max(0.01, Math.min(0.99, conf));
                       JSONObject item = new JSONObject();
                       item.put("word",
                               partWords.get(w).text.toLowerCase(
@@ -6532,11 +6710,11 @@ jobs:
           # V19 version stamp: versionCode/versionName 19 so every
           # APK states its version and installs over the previous.
           import re as _re
-          gradle, _n = _re.subn(r"versionCode\s+\d+", "versionCode 19", gradle, count=1)
-          gradle, _n2 = _re.subn(r'versionName\s+"[^"]*"', 'versionName "19"', gradle, count=1)
+          gradle, _n = _re.subn(r"versionCode\s+\d+", "versionCode 20", gradle, count=1)
+          gradle, _n2 = _re.subn(r'versionName\s+"[^"]*"', 'versionName "20"', gradle, count=1)
           if _n or _n2:
               changed = True
-              print("versionCode/versionName set to 19")
+              print("versionCode/versionName set to 20")
           if "abiFilters" not in gradle:
               anchor = "defaultConfig {"
               if anchor not in gradle:
@@ -7089,6 +7267,7 @@ jobs:
                   '                <action android:name="com.velotone.playback.PREVIOUS" />\n'
                   '                <action android:name="com.velotone.playback.MEDIA_BUTTON" />\n'
                   '                <action android:name="com.velotone.playback.DISMISSED" />\n'
+                  '                <action android:name="com.velotone.playback.STOP" />\n'
                   '            </intent-filter>\n'
                   '        </receiver>\n'
               )
@@ -7096,6 +7275,13 @@ jobs:
               print("PlaybackReceiver declared in AndroidManifest.xml")
           else:
               print("PlaybackReceiver already declared in AndroidManifest.xml")
+              if 'com.velotone.playback.STOP' not in xml:
+                  xml = xml.replace(
+                      '<action android:name="com.velotone.playback.DISMISSED" />',
+                      '<action android:name="com.velotone.playback.DISMISSED" />\n'
+                      '                <action android:name="com.velotone.playback.STOP" />',
+                      1)
+                  print("PlaybackReceiver STOP action added to AndroidManifest.xml")
           if "com.google.android.gms.ads.APPLICATION_ID" in xml:
               print("AdMob App ID already present in AndroidManifest.xml")
           else:
