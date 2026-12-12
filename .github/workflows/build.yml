@@ -408,7 +408,7 @@ jobs:
           main_path = os.path.join(pkg_dir, "MainActivity.java")
           with open(main_path, "r", encoding="utf-8") as f:
               main_src = f.read()
-          if "SafFolderPlugin" in main_src:
+          if "registerPlugin(SafFolderPlugin.class);" in main_src:
               print("SafFolderPlugin already registered in MainActivity.java")
           else:
               replacement = chr(10).join([
@@ -427,6 +427,11 @@ jobs:
               with open(main_path, "w", encoding="utf-8") as f:
                   f.write(new_src)
               print("SafFolderPlugin registered in MainActivity.java")
+          with open(main_path, "r", encoding="utf-8") as f:
+              verify_src = f.read()
+          if "registerPlugin(SafFolderPlugin.class);" not in verify_src:
+              print("ERROR: registerPlugin(SafFolderPlugin.class); missing from MainActivity.java after patch")
+              sys.exit(1)
           PYEOF
 
       - name: Install the native ringtone plugin
@@ -714,7 +719,7 @@ jobs:
           main_path = os.path.join(pkg_dir, "MainActivity.java")
           with open(main_path, "r", encoding="utf-8") as f:
               main_src = f.read()
-          if "RingtonePlugin" in main_src:
+          if "registerPlugin(RingtonePlugin.class);" in main_src:
               print("RingtonePlugin already registered in MainActivity.java")
           elif "registerPlugin(SafFolderPlugin.class);" in main_src:
               new_src = main_src.replace(
@@ -742,6 +747,11 @@ jobs:
               with open(main_path, "w", encoding="utf-8") as f:
                   f.write(new_src)
               print("RingtonePlugin registered in MainActivity.java")
+          with open(main_path, "r", encoding="utf-8") as f:
+              verify_src = f.read()
+          if "registerPlugin(RingtonePlugin.class);" not in verify_src:
+              print("ERROR: registerPlugin(RingtonePlugin.class); missing from MainActivity.java after patch")
+              sys.exit(1)
           PYEOF
 
       - name: Install the native artwork plugin
@@ -931,7 +941,7 @@ jobs:
           main_path = os.path.join(pkg_dir, "MainActivity.java")
           with open(main_path, "r", encoding="utf-8") as f:
               main_src = f.read()
-          if "ArtworkPlugin" in main_src:
+          if "registerPlugin(ArtworkPlugin.class);" in main_src:
               print("ArtworkPlugin already registered in MainActivity.java")
           elif "registerPlugin(RingtonePlugin.class);" in main_src:
               new_src = main_src.replace(
@@ -943,6 +953,11 @@ jobs:
               print("ArtworkPlugin registered in MainActivity.java")
           else:
               print("ERROR: could not patch MainActivity.java to register ArtworkPlugin")
+              sys.exit(1)
+          with open(main_path, "r", encoding="utf-8") as f:
+              verify_src = f.read()
+          if "registerPlugin(ArtworkPlugin.class);" not in verify_src:
+              print("ERROR: registerPlugin(ArtworkPlugin.class); missing from MainActivity.java after patch")
               sys.exit(1)
           PYEOF
 
@@ -1077,7 +1092,7 @@ jobs:
           main_path = os.path.join(pkg_dir, "MainActivity.java")
           with open(main_path, "r", encoding="utf-8") as f:
               main_src = f.read()
-          if "KeepScreenOnPlugin" in main_src:
+          if "registerPlugin(KeepScreenOnPlugin.class);" in main_src:
               print("KeepScreenOnPlugin already registered in MainActivity.java")
           elif "registerPlugin(ArtworkPlugin.class);" in main_src:
               new_src = main_src.replace(
@@ -1089,6 +1104,11 @@ jobs:
               print("KeepScreenOnPlugin registered in MainActivity.java")
           else:
               print("ERROR: could not patch MainActivity.java to register KeepScreenOnPlugin")
+              sys.exit(1)
+          with open(main_path, "r", encoding="utf-8") as f:
+              verify_src = f.read()
+          if "registerPlugin(KeepScreenOnPlugin.class);" not in verify_src:
+              print("ERROR: registerPlugin(KeepScreenOnPlugin.class); missing from MainActivity.java after patch")
               sys.exit(1)
           PYEOF
 
@@ -3338,7 +3358,7 @@ jobs:
           main_path = os.path.join(pkg_dir, "MainActivity.java")
           with open(main_path, "r", encoding="utf-8") as f:
               main_src = f.read()
-          if "PlaybackPlugin" in main_src:
+          if "registerPlugin(PlaybackPlugin.class);" in main_src:
               print("PlaybackPlugin already registered in MainActivity.java")
           elif "registerPlugin(KeepScreenOnPlugin.class);" in main_src:
               new_src = main_src.replace(
@@ -3351,6 +3371,11 @@ jobs:
           else:
               print("ERROR: could not patch MainActivity.java to register PlaybackPlugin")
               sys.exit(1)
+          with open(main_path, "r", encoding="utf-8") as f:
+              verify_src = f.read()
+          if "registerPlugin(PlaybackPlugin.class);" not in verify_src:
+              print("ERROR: registerPlugin(PlaybackPlugin.class); missing from MainActivity.java after patch")
+              sys.exit(1)
           PYEOF
 
       - name: Install the native lyrics alignment plugin (Vosk)
@@ -3361,7 +3386,8 @@ jobs:
         # downloaded lines. Models: Vosk small en-US 0.15 + Hindi
         # 0.22 (Apache-2.0, toolkit and models), downloaded by the
         # app itself on first Lyrics use from the owner's own
-        # GitHub repo (models/ folder, raw.githubusercontent.com) —
+        # GitHub Release assets (models-v1 release; the web upload
+        # cap makes plain repo files impossible at 41-44 MB) —
         # never bundled, so the APK stays small and the packs can
         # move via the remote config without an app update. Audio
         # never leaves the phone. The step also adds the Vosk
@@ -3901,7 +3927,7 @@ jobs:
           main_path = os.path.join(pkg_dir, "MainActivity.java")
           with open(main_path, "r", encoding="utf-8") as f:
               main_src = f.read()
-          if "AlignmentPlugin" in main_src:
+          if "registerPlugin(AlignmentPlugin.class);" in main_src:
               print("AlignmentPlugin already registered in MainActivity.java")
           elif "registerPlugin(PlaybackPlugin.class);" in main_src:
               new_src = main_src.replace(
@@ -3943,6 +3969,16 @@ jobs:
           if changed:
               with open(gradle_path, "w", encoding="utf-8") as f:
                   f.write(gradle)
+          with open(main_path, "r", encoding="utf-8") as f:
+              verify_src = f.read()
+          if "registerPlugin(AlignmentPlugin.class);" not in verify_src:
+              print("ERROR: registerPlugin(AlignmentPlugin.class); missing from MainActivity.java after patch")
+              sys.exit(1)
+          for plugin_name in ["SafFolderPlugin", "RingtonePlugin", "ArtworkPlugin", "KeepScreenOnPlugin", "PlaybackPlugin", "AlignmentPlugin"]:
+              if "registerPlugin(" + plugin_name + ".class);" not in verify_src:
+                  print("ERROR: registerPlugin(" + plugin_name + ".class); missing from MainActivity.java")
+                  sys.exit(1)
+          print("All plugin registrations verified in MainActivity.java")
           PYEOF
 
       - name: Inject the AdMob App ID, media permissions and background-playback permissions into AndroidManifest.xml
