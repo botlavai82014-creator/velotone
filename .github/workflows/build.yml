@@ -1163,6 +1163,8 @@ jobs:
           import android.graphics.Bitmap;
           import android.graphics.BitmapFactory;
           import android.media.AudioAttributes;
+          import android.media.AudioDeviceCallback;
+          import android.media.AudioDeviceInfo;
           import android.media.AudioFocusRequest;
           import android.media.AudioManager;
           import android.media.MediaMetadata;
@@ -1315,6 +1317,14 @@ jobs:
               private static boolean taskRemoved = false;
               private static boolean notificationDismissed = false;
               private static BroadcastReceiver noisyReceiver = null;
+              // V21 headphone unplug/replug: paused ONLY by the
+              // noisy-audio event (headphones/BT disconnected),
+              // so a replug may resume. Every explicit pause
+              // (in-app, panel, sleep timer, focus loss, dismiss)
+              // clears it — a user pause is never resumed.
+              private static boolean pausedByNoisy = false;
+              private static BroadcastReceiver headsetReceiver = null;
+              private static AudioDeviceCallback audioDeviceCallback = null;
 
               // ---- single-owner rework state (2026-12-12) -------------------------
               // The engine is now the ONLY owner of the media session,
@@ -1464,6 +1474,7 @@ jobs:
                               registerNoisyReceiverLocked();
                               loadTrackLocked(index, mirrorPositionSec, mirrorIsPlaying);
                           } else if (active) {
+                              registerNoisyReceiverLocked();
                               Track current = currentTrackLocked();
                               if (current != null
                                       && !current.id.equals(playingTrackId)
@@ -1491,6 +1502,7 @@ jobs:
                               // mirrored state while the web player plays.
                               ensureServiceLocked();
                               createSessionLocked();
+                              registerNoisyReceiverLocked();
                               Track current = currentTrackLocked();
                               if (current != null) loadCoverLocked(current);
                               updateSessionLocked();
@@ -2015,6 +2027,7 @@ jobs:
                           if (mirrorIsPlaying) notificationDismissed = false;
                           ensureServiceLocked();
                           createSessionLocked();
+                          registerNoisyReceiverLocked();
                           loadCoverLocked(track);
                           updateSessionLocked();
                           postNotificationLocked(null);
@@ -2113,7 +2126,10 @@ jobs:
                           mirrorIsPlaying = isPlayerPlayingLocked();
                           mirrorUpdatedAtMs = System.currentTimeMillis();
                           releasePlayerLocked();
-                          unregisterNoisyReceiverLocked();
+                          // V21: noisy/headset receivers stay
+                          // registered across handback so the web
+                          // player gets the same unplug-pause /
+                          // replug-resume behaviour.
                           abandonFocusLocked();
                           active = false;
                           wantPlay = false;
@@ -2453,6 +2469,12 @@ jobs:
                           appContext = context.getApplicationContext();
                       }
                       if (action == null) return;
+                      if ("clear-noisy-resume".equals(action)) {
+                          // Explicit user pause on the web player:
+                          // a headphone replug must not resume.
+                          pausedByNoisy = false;
+                          return;
+                      }
                       if (!active) {
                           // Settings/cover are stored for the next
                           // engage; transport takes over from the
@@ -2608,6 +2630,9 @@ jobs:
               private static void loadTrackLocked(int newIndex, double positionSec, boolean play) {
                   Track track = newIndex >= 0 && newIndex < queue.size() ? queue.get(newIndex) : null;
                   if (track == null || appContext == null) return;
+                  if (play || !track.id.equals(playingTrackId)) {
+                      pausedByNoisy = false;
+                  }
                   index = newIndex;
                   playingTrackId = track.id;
                   wantPlay = play;
@@ -2722,6 +2747,7 @@ jobs:
               }
 
               private static void playLocked() {
+                  pausedByNoisy = false;
                   wantPlay = true;
                   mirrorIsPlaying = true;
                   if (player == null) {
@@ -2747,6 +2773,11 @@ jobs:
               }
 
               private static void pauseLocked() {
+                  pauseLocked(false);
+              }
+
+              private static void pauseLocked(boolean fromNoisy) {
+                  if (!fromNoisy) pausedByNoisy = false;
                   wantPlay = false;
                   mirrorIsPlaying = false;
                   resumeOnFocusGain = false;
@@ -2988,31 +3019,149 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
+              /** V21: output became noisy (headphones unplugged,
+               *  Bluetooth disconnected) — pause like other
+               *  players, and remember THIS pause may resume on
+               *  replug. Android's own ACTION_AUDIO_BECOMING_NOISY
+               *  is the signal; no polling, no extra permission. */
+              private static void handleNoisyPauseLocked() {
+                  if (active) {
+                      if (isPlayerPlayingLocked() || wantPlay) {
+                          pausedByNoisy = true;
+                          pauseLocked(true);
+                      }
+                  } else if (mirrorIsPlaying && webAliveLocked()
+                          && commandListener != null) {
+                      // Web-player song (legacy/session): forward
+                      // the pause to live JS.
+                      pausedByNoisy = true;
+                      mirrorIsPlaying = false;
+                      queueCommandLocked("music-controls-pause", -1);
+                  }
+              }
+
+              /** V21: headphones reconnected — resume ONLY a
+               *  noisy pause, never a user pause. */
+              private static void handleHeadsetReplugLocked() {
+                  if (!pausedByNoisy) return;
+                  if (active) {
+                      if (!isPlayerPlayingLocked()) playLocked();
+                  } else if (webAliveLocked() && commandListener != null) {
+                      pausedByNoisy = false;
+                      mirrorIsPlaying = true;
+                      queueCommandLocked("music-controls-play", -1);
+                  }
+              }
+
+              private static boolean isPrivateOutputDevice(
+                      AudioDeviceInfo device) {
+                  if (device == null || !device.isSink()) return false;
+                  int type = device.getType();
+                  return type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                          || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                          || type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                          || type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                          || type == AudioDeviceInfo.TYPE_USB_HEADSET
+                          || type == AudioDeviceInfo.TYPE_USB_DEVICE
+                          || type == AudioDeviceInfo.TYPE_BLE_HEADSET;
+              }
+
               private static void registerNoisyReceiverLocked() {
-                  if (appContext == null || noisyReceiver != null) return;
+                  if (appContext == null) return;
                   try {
-                      noisyReceiver = new BroadcastReceiver() {
-                          @Override
-                          public void onReceive(Context context, Intent intent) {
-                              synchronized (LOCK) {
-                                  pauseLocked();
+                      if (noisyReceiver == null) {
+                          noisyReceiver = new BroadcastReceiver() {
+                              @Override
+                              public void onReceive(Context context, Intent intent) {
+                                  synchronized (LOCK) {
+                                      handleNoisyPauseLocked();
+                                  }
                               }
+                          };
+                          appContext.registerReceiver(noisyReceiver,
+                                  new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
+                      }
+                      if (headsetReceiver == null) {
+                          headsetReceiver = new BroadcastReceiver() {
+                              @Override
+                              public void onReceive(Context context, Intent intent) {
+                                  synchronized (LOCK) {
+                                      // ACTION_HEADSET_PLUG state:
+                                      // 1 = plugged in, 0 = unplugged
+                                      // (the noisy broadcast pauses).
+                                      if (intent != null
+                                              && intent.getIntExtra("state", 0) == 1) {
+                                          handleHeadsetReplugLocked();
+                                      }
+                                  }
+                              }
+                          };
+                          appContext.registerReceiver(headsetReceiver,
+                                  new IntentFilter(Intent.ACTION_HEADSET_PLUG));
+                      }
+                      if (audioDeviceCallback == null
+                              && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                          // Bluetooth / USB reconnects do not fire
+                          // ACTION_HEADSET_PLUG; Android's audio
+                          // device callback is the native signal.
+                          audioDeviceCallback = new AudioDeviceCallback() {
+                              @Override
+                              public void onAudioDevicesAdded(
+                                      AudioDeviceInfo[] addedDevices) {
+                                  synchronized (LOCK) {
+                                      if (addedDevices == null) return;
+                                      for (AudioDeviceInfo device : addedDevices) {
+                                          if (isPrivateOutputDevice(device)) {
+                                              handleHeadsetReplugLocked();
+                                              return;
+                                          }
+                                      }
+                                  }
+                              }
+                          };
+                          AudioManager manager = (AudioManager)
+                                  appContext.getSystemService(Context.AUDIO_SERVICE);
+                          if (manager != null) {
+                              manager.registerAudioDeviceCallback(
+                                      audioDeviceCallback,
+                                      new android.os.Handler(
+                                              android.os.Looper.getMainLooper()));
                           }
-                      };
-                      appContext.registerReceiver(noisyReceiver,
-                              new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
+                      }
                   } catch (Exception ignored) {
-                      noisyReceiver = null;
+                      // Registration is best-effort: playback itself
+                      // must never break because of it.
                   }
               }
 
               private static void unregisterNoisyReceiverLocked() {
-                  if (appContext != null && noisyReceiver != null) {
+                  pausedByNoisy = false;
+                  if (appContext != null) {
                       try {
-                          appContext.unregisterReceiver(noisyReceiver);
+                          if (noisyReceiver != null) {
+                              appContext.unregisterReceiver(noisyReceiver);
+                          }
+                      } catch (Exception ignored) {}
+                      try {
+                          if (headsetReceiver != null) {
+                              appContext.unregisterReceiver(headsetReceiver);
+                          }
+                      } catch (Exception ignored) {}
+                      try {
+                          if (audioDeviceCallback != null
+                                  && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                              AudioManager manager = (AudioManager)
+                                      appContext.getSystemService(Context.AUDIO_SERVICE);
+                              if (manager != null) {
+                                  manager.unregisterAudioDeviceCallback(
+                                          audioDeviceCallback);
+                              }
+                          }
                       } catch (Exception ignored) {}
                   }
                   noisyReceiver = null;
+                  headsetReceiver = null;
+                  audioDeviceCallback = null;
               }
 
               // ---- media session + notification ---------------------------------------------
@@ -6707,14 +6856,14 @@ jobs:
                   1)
               changed = True
               print("ONNX Runtime Android added to app/build.gradle")
-          # V19 version stamp: versionCode/versionName 19 so every
+          # V21 version stamp: versionCode/versionName 21 so every
           # APK states its version and installs over the previous.
           import re as _re
-          gradle, _n = _re.subn(r"versionCode\s+\d+", "versionCode 20", gradle, count=1)
-          gradle, _n2 = _re.subn(r'versionName\s+"[^"]*"', 'versionName "20"', gradle, count=1)
+          gradle, _n = _re.subn(r"versionCode\s+\d+", "versionCode 21", gradle, count=1)
+          gradle, _n2 = _re.subn(r'versionName\s+"[^"]*"', 'versionName "21"', gradle, count=1)
           if _n or _n2:
               changed = True
-              print("versionCode/versionName set to 20")
+              print("versionCode/versionName set to 21")
           if "abiFilters" not in gradle:
               anchor = "defaultConfig {"
               if anchor not in gradle:
