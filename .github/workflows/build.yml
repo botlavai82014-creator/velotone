@@ -1115,7 +1115,7 @@ jobs:
               sys.exit(1)
           PYEOF
 
-      - name: Install the native playback takeover engine
+      - name: Install the native playback engine (native ownership)
         # Recents-swipe survival (user device test 2026-12-12):
         # swiping VeloTone from Recents destroys the Capacitor
         # activity and its WebView -- and the WebView audio element
@@ -1298,6 +1298,7 @@ jobs:
               private static boolean resumeOnFocusGain = false;
               private static boolean ducked = false;
               private static AudioFocusRequest focusRequest = null;
+              private static AudioManager.OnAudioFocusChangeListener focusListener = null;
               // Lifecycle state machine (user request 2026-12-12):
               //   playing + swipe            -> takeover, keep playing,
               //                                 persistent notification
@@ -1323,6 +1324,32 @@ jobs:
               // bind it after full process death); the activity and
               // WebView only mirror state in and receive commands out.
               private static Service serviceRef = null;
+              // True once onStartCommand ran (started, not merely
+              // bound by SystemUI for resumption). A bound-only
+              // service must NOT go foreground or re-post a
+              // dismissed notification — that resurrection is
+              // what broke media-output resume.
+              private static boolean serviceStarted = false;
+              // Track id the native player actually loaded; mirror
+              // updates compare against it so a queue edit can
+              // never silently swap the playing song, and a real
+              // current-song change always loads.
+              private static String playingTrackId = "";
+              // Periodic position persist while native playback
+              // runs, so a process kill resumes near the true
+              // position (JS polls do not persist natively).
+              private static final android.os.Handler persistHandler =
+                      new android.os.Handler(android.os.Looper.getMainLooper());
+              private static final Runnable persistTick = new Runnable() {
+                  @Override public void run() {
+                      synchronized (LOCK) {
+                          if (active && (isPlayerPlayingLocked() || wantPlay)) {
+                              persistMirrorLocked(true);
+                              persistHandler.postDelayed(this, 5000);
+                          }
+                      }
+                  }
+              };
               // Last time the live JS layer contacted the engine (any
               // Playback plugin call). Shade commands forward to JS
               // only while this is fresh; otherwise they apply
@@ -1409,21 +1436,41 @@ jobs:
                               notificationDismissed = false;
                           }
                           noteJsContactLocked();
-                          if (active && activate) {
-                              // The user picked a song in-app while the engine
-                              // owns playback: load it here, at once.
+                          if (activate) {
+                              // V19 full native ownership: explicit
+                              // play engages the native player NOW,
+                              // whether or not it was already active
+                              // (previously activate only loaded
+                              // when already active, so first play
+                              // stayed on the web element and the
+                              // panel died with the WebView).
+                              active = true;
+                              notificationDismissed = false;
+                              createSessionLocked();
+                              ensureServiceLocked();
+                              registerNoisyReceiverLocked();
                               loadTrackLocked(index, mirrorPositionSec, mirrorIsPlaying);
                           } else if (active) {
-                              applyEffectsLocked();
-                              applyVolumeLocked();
-                              // Track may have changed under the live
-                              // engine: cover/session/panel must
-                              // follow (previously this path left
-                              // the old cover on the new track).
                               Track current = currentTrackLocked();
-                              if (current != null) loadCoverLocked(current);
-                              updateSessionLocked();
-                              postNotificationLocked(null);
+                              if (current != null
+                                      && !current.id.equals(playingTrackId)
+                                      && player != null) {
+                                  // Current song really changed
+                                  // under the live engine (e.g. the
+                                  // playing song was removed):
+                                  // load the mirrored song at the
+                                  // mirrored position/state.
+                                  loadTrackLocked(index, mirrorPositionSec,
+                                          mirrorIsPlaying);
+                              } else {
+                                  // Queue/cover/settings update only:
+                                  // never disturb playback state.
+                                  applyEffectsLocked();
+                                  applyVolumeLocked();
+                                  if (current != null) loadCoverLocked(current);
+                                  updateSessionLocked();
+                                  postNotificationLocked(null);
+                              }
                           } else {
                               // The engine owns the panel from the first
                               // engaged playback: make sure the service
@@ -1594,6 +1641,10 @@ jobs:
                   }
                   if (ensureTakeover(appContext)) {
                       handleShadeCommand(appContext, message, seekMs);
+                  } else if (commandListener != null) {
+                      // Session-only song the engine cannot play:
+                      // queue for JS instead of dropping the tap.
+                      queueCommandLocked(message, seekMs);
                   }
               }
 
@@ -1708,7 +1759,12 @@ jobs:
                *  already attached. Media-button / media-session
                *  starts are exempt from background FGS limits. */
               private static void ensureServiceLocked() {
-                  if (appContext == null || serviceRef != null) return;
+                  // A SystemUI resumption BIND alone is not a
+                  // started service: if playback starts from the
+                  // media-output panel, the service must also be
+                  // started or it dies when SystemUI unbinds.
+                  if (appContext == null) return;
+                  if (serviceRef != null && serviceStarted) return;
                   try {
                       Intent intent = new Intent(appContext, PlaybackService.class);
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1744,7 +1800,19 @@ jobs:
                               Track track = currentTrackLocked();
                               if (track != null) loadCoverLocked(track);
                               updateSessionLocked();
-                              if (service != null) startForegroundLocked(service);
+                              // Foreground ONLY when started (not a
+                              // SystemUI resumption bind) and not
+                              // dismissed-paused: a bind must show
+                              // the recent item, never resurrect
+                              // the panel or crash on an FGS start
+                              // from the background.
+                              boolean playing = active
+                                      ? (isPlayerPlayingLocked() || wantPlay)
+                                      : mirrorIsPlaying;
+                              if (service != null && serviceStarted
+                                      && !(notificationDismissed && !playing)) {
+                                  startForegroundLocked(service);
+                              }
                           }
                       } catch (Exception ex) {
                           Log.w(TAG, "attachService failed", ex);
@@ -1757,13 +1825,30 @@ jobs:
                *  key event through the same transport rule. */
               public static void onServiceStart(Service service, Intent intent) {
                   synchronized (LOCK) {
+                      serviceStarted = true;
                       attachService(service);
                       if (intent != null
                               && Intent.ACTION_MEDIA_BUTTON.equals(intent.getAction())) {
                           handleMediaButtonEventLocked(intent);
                       }
-                      if (service != null && hasMirrorOrActive()) {
-                          startForegroundLocked(service);
+                      if (service != null) {
+                          // startForegroundService contract: the
+                          // service MUST call startForeground
+                          // promptly or Android kills the process
+                          // (ForegroundServiceDidNotStartInTime) —
+                          // even with no mirror (headset tap on a
+                          // fresh install). Fallback notification,
+                          // then stop cleanly if nothing to play.
+                          if (!startForegroundLocked(service)
+                                  || !hasMirrorOrActive()) {
+                              try {
+                                  service.stopForeground(true);
+                              } catch (Exception ignored) {}
+                              try {
+                                  service.stopSelf();
+                              } catch (Exception ignored) {}
+                              serviceStarted = false;
+                          }
                       }
                   }
               }
@@ -1772,6 +1857,7 @@ jobs:
                   synchronized (LOCK) {
                       if (serviceRef == service) {
                           serviceRef = null;
+                          serviceStarted = false;
                       }
                   }
               }
@@ -1813,7 +1899,8 @@ jobs:
                       if (track == null) return items;
                       MediaDescription.Builder description = new MediaDescription.Builder()
                               .setMediaId(track.id.length() > 0 ? track.id : "velotone-current")
-                              .setTitle(track.title)
+                              .setTitle(track.title.length() > 0
+                                      ? track.title : "VeloTone")
                               .setSubtitle(track.artist);
                       Bitmap recentCover = currentCoverBitmapLocked();
                       if (recentCover != null) {
@@ -2001,16 +2088,28 @@ jobs:
                           if (context != null) {
                               appContext = context.getApplicationContext();
                           }
+                          // Capture the true position BEFORE
+                          // releasing the player, so resumption
+                          // continues where the song stopped.
+                          if (active) {
+                              mirrorPositionSec = currentPositionLocked();
+                              mirrorUpdatedAtMs = System.currentTimeMillis();
+                          }
                           releasePlayerLocked();
                           releaseSessionLocked();
                           unregisterNoisyReceiverLocked();
                           abandonFocusLocked();
                           active = false;
                           wantPlay = false;
+                          mirrorIsPlaying = false;
+                          // Keep the last song for media-output
+                          // resumption: persist BEFORE clearing
+                          // (previously the mirror was deleted /
+                          // persisted empty, so resume after a
+                          // full close had nothing to play).
+                          persistMirrorLocked(true);
                           queue = new ArrayList<Track>();
                           index = -1;
-                          mirrorIsPlaying = false;
-                          deletePersistedMirrorLocked();
                           if (appContext != null) {
                               NotificationManager manager = (NotificationManager)
                                       appContext.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -2127,16 +2226,22 @@ jobs:
                *  present). A later fresh open starts clean and paused. */
               private static void shutdownAndReleaseLocked() {
                   try {
+                      if (active) {
+                          mirrorPositionSec = currentPositionLocked();
+                          mirrorUpdatedAtMs = System.currentTimeMillis();
+                      }
                       releasePlayerLocked();
                       releaseSessionLocked();
                       unregisterNoisyReceiverLocked();
                       abandonFocusLocked();
                       active = false;
                       wantPlay = false;
+                      mirrorIsPlaying = false;
+                      // Persist the last song/position BEFORE
+                      // clearing, for media resumption.
+                      persistMirrorLocked(true);
                       queue = new ArrayList<Track>();
                       index = -1;
-                      mirrorIsPlaying = false;
-                      persistMirrorLocked(true);
                       if (appContext != null) {
                           NotificationManager manager = (NotificationManager)
                                   appContext.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -2292,9 +2397,44 @@ jobs:
                       if (context != null) {
                           appContext = context.getApplicationContext();
                       }
-                      if (!active || action == null) return;
+                      if (action == null) return;
+                      if (!active) {
+                          // Settings/cover are stored for the next
+                          // engage; transport takes over from the
+                          // mirror instead of being dropped (the
+                          // engage/command race lost taps).
+                          if ("settings".equals(action) && options != null) {
+                              if (options.has("shuffle")) shuffle = options.optBoolean("shuffle", shuffle);
+                              if (options.has("repeat")) repeat = normalizeRepeat(options.optString("repeat", repeat));
+                              JSONArray gains = options.optJSONArray("eqGains");
+                              if (gains != null) {
+                                  for (int i = 0; i < eqGains.length; i++) {
+                                      eqGains[i] = gains.optDouble(i, eqGains[i]);
+                                  }
+                              }
+                              if (options.has("bassLevel")) bassLevel = options.optDouble("bassLevel", bassLevel);
+                              if (options.has("volume")) volume = clamp01(options.optDouble("volume", volume));
+                              return;
+                          }
+                          if ("stop".equals(action)) return;
+                          if (index < 0 || index >= queue.size()) {
+                              loadPersistedMirrorLocked();
+                          }
+                          if (!ensureTakeover(appContext)) return;
+                      }
                       try {
-                          if ("play".equals(action)) {
+                          if ("stop".equals(action)) {
+                              stopAndClear(appContext);
+                          } else if ("cover".equals(action) && options != null) {
+                              Track current = currentTrackLocked();
+                              if (current != null
+                                      && current.id.equals(options.optString("trackId", ""))) {
+                                  current.cover = options.optString("cover", "");
+                                  loadCoverLocked(current);
+                                  updateSessionLocked();
+                                  postNotificationLocked(null);
+                              }
+                          } else if ("play".equals(action)) {
                               playLocked();
                           } else if ("pause".equals(action)) {
                               pauseLocked();
@@ -2414,6 +2554,7 @@ jobs:
                   Track track = newIndex >= 0 && newIndex < queue.size() ? queue.get(newIndex) : null;
                   if (track == null || appContext == null) return;
                   index = newIndex;
+                  playingTrackId = track.id;
                   wantPlay = play;
                   mirrorIsPlaying = play;
                   mirrorPositionSec = Math.max(0, positionSec);
@@ -2424,6 +2565,13 @@ jobs:
                   loadCoverLocked(track);
                   try {
                       player = new MediaPlayer();
+                      // Android's built-in playback wake lock:
+                      // CPU stays awake while playing with the
+                      // screen off (WAKE_LOCK is declared).
+                      try {
+                          player.setWakeMode(appContext,
+                                  android.os.PowerManager.PARTIAL_WAKE_LOCK);
+                      } catch (Exception ignored) {}
                       player.setAudioAttributes(new AudioAttributes.Builder()
                               .setUsage(AudioAttributes.USAGE_MEDIA)
                               .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -2457,9 +2605,12 @@ jobs:
                                       if (wantPlay) {
                                           requestFocusLocked();
                                           mp.start();
+                                          persistHandler.removeCallbacks(persistTick);
+                                          persistHandler.postDelayed(persistTick, 5000);
                                       }
                                       updateSessionLocked();
                                       postNotificationLocked(null);
+                                      persistMirrorLocked(true);
                                   } catch (Exception ex) {
                                       Log.w(TAG, "onPrepared failed", ex);
                                   }
@@ -2530,8 +2681,14 @@ jobs:
                           Log.w(TAG, "play failed", ex);
                       }
                   }
+                  notificationDismissed = false;
+                  ensureServiceLocked();
+                  if (serviceRef != null) startForegroundLocked(serviceRef);
+                  persistHandler.removeCallbacks(persistTick);
+                  persistHandler.postDelayed(persistTick, 5000);
                   updateSessionLocked();
                   postNotificationLocked(null);
+                  persistMirrorLocked(true);
               }
 
               private static void pauseLocked() {
@@ -2545,8 +2702,10 @@ jobs:
                   }
                   mirrorPositionSec = currentPositionLocked();
                   mirrorUpdatedAtMs = System.currentTimeMillis();
+                  persistHandler.removeCallbacks(persistTick);
                   updateSessionLocked();
                   postNotificationLocked(null);
+                  persistMirrorLocked(true);
               }
 
               private static void seekLocked(double positionSec) {
@@ -2570,6 +2729,12 @@ jobs:
 
               private static void advanceLocked(int direction, boolean auto) {
                   if (queue.isEmpty()) return;
+                  if (direction == -1 && !auto
+                          && currentPositionLocked() > 3) {
+                      seekLocked(0);
+                      if (!isPlayerPlayingLocked() && wantPlay) playLocked();
+                      return;
+                  }
                   int next;
                   if (shuffle && direction == 1 && queue.size() > 1) {
                       do {
@@ -2611,17 +2776,27 @@ jobs:
 
               // ---- effects (EQ + bass, mirroring the web graph approximately) -----------
 
+              private static int effectsSessionId = -1;
+
               private static void applyEffectsLocked() {
-                  releaseEffectsLocked();
                   if (player == null) return;
                   try {
                       int sessionId = player.getAudioSessionId();
+                      if (sessionId != effectsSessionId) {
+                          releaseEffectsLocked();
+                          effectsSessionId = sessionId;
+                      }
                       boolean anyGain = false;
                       for (double gain : eqGains) {
                           if (Math.abs(gain) > 0.01) anyGain = true;
                       }
                       if (anyGain) {
-                          equalizer = new Equalizer(0, sessionId);
+                          // Android built-in audiofx Equalizer on
+                          // the native player's session, updated
+                          // in place (no recreate-per-slider-tick).
+                          if (equalizer == null) {
+                              equalizer = new Equalizer(0, sessionId);
+                          }
                           short bands = equalizer.getNumberOfBands();
                           short[] range = equalizer.getBandLevelRange();
                           for (short band = 0; band < bands; band++) {
@@ -2641,14 +2816,21 @@ jobs:
                               equalizer.setBandLevel(band, level);
                           }
                           equalizer.setEnabled(true);
+                      } else if (equalizer != null) {
+                          equalizer.setEnabled(false);
                       }
                       if (bassLevel > 0.5) {
-                          bassBoost = new BassBoost(0, sessionId);
+                          // Android built-in BassBoost, in place.
+                          if (bassBoost == null) {
+                              bassBoost = new BassBoost(0, sessionId);
+                          }
                           if (bassBoost.getStrengthSupported()) {
                               bassBoost.setStrength((short) Math.round(
                                       Math.max(0, Math.min(100, bassLevel)) * 10));
                           }
                           bassBoost.setEnabled(true);
+                      } else if (bassBoost != null) {
+                          bassBoost.setEnabled(false);
                       }
                   } catch (Exception ex) {
                       // Some devices expose no audio effects: playback itself
@@ -2659,6 +2841,7 @@ jobs:
               }
 
               private static void releaseEffectsLocked() {
+                  effectsSessionId = -1;
                   if (equalizer != null) {
                       try { equalizer.release(); } catch (Exception ignored) {}
                       equalizer = null;
@@ -2685,7 +2868,8 @@ jobs:
                       AudioManager manager = (AudioManager)
                               appContext.getSystemService(Context.AUDIO_SERVICE);
                       if (manager == null) return;
-                      AudioManager.OnAudioFocusChangeListener listener =
+                      if (focusListener == null) {
+                          focusListener =
                               new AudioManager.OnAudioFocusChangeListener() {
                                   @Override
                                   public void onAudioFocusChange(int change) {
@@ -2716,7 +2900,10 @@ jobs:
                                       }
                                   }
                               };
+                      }
+                      AudioManager.OnAudioFocusChangeListener listener = focusListener;
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          if (focusRequest == null) {
                           focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                                   .setAudioAttributes(new AudioAttributes.Builder()
                                           .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -2724,6 +2911,7 @@ jobs:
                                           .build())
                                   .setOnAudioFocusChangeListener(listener)
                                   .build();
+                          }
                           manager.requestAudioFocus(focusRequest);
                       } else {
                           manager.requestAudioFocus(listener, AudioManager.STREAM_MUSIC,
@@ -2804,6 +2992,19 @@ jobs:
                           @Override public void onStop() {
                               synchronized (LOCK) { routeTransportLocked("music-controls-pause", -1); }
                           }
+                          @Override public void onPrepare() {
+                              synchronized (LOCK) { prepareLocked(); }
+                          }
+                          @Override public void onPrepareFromMediaId(
+                                  String mediaId, android.os.Bundle extras) {
+                              synchronized (LOCK) { prepareLocked(); }
+                          }
+                          @Override public void onPlayFromMediaId(
+                                  String mediaId, android.os.Bundle extras) {
+                              synchronized (LOCK) {
+                                  routeTransportLocked("music-controls-play", -1);
+                              }
+                          }
                       });
                       Intent mediaButton = new Intent(appContext, MediaButtonReceiver.class);
                       mediaButton.setAction(Intent.ACTION_MEDIA_BUTTON);
@@ -2815,6 +3016,22 @@ jobs:
                       Log.w(TAG, "session create failed", ex);
                       session = null;
                   }
+              }
+
+              /** Prepare without playing (resumption prepare):
+               *  load the last song paused so the panel shows the
+               *  true state; never autoplay. */
+              private static void prepareLocked() {
+                  if (active) {
+                      updateSessionLocked();
+                      return;
+                  }
+                  if (index < 0 || index >= queue.size()) {
+                      loadPersistedMirrorLocked();
+                  }
+                  if (index < 0 || index >= queue.size()) return;
+                  mirrorIsPlaying = false;
+                  ensureTakeover(appContext);
               }
 
               private static void releaseSessionLocked() {
@@ -2976,16 +3193,20 @@ jobs:
                   }
               }
 
-              private static void startForegroundLocked(Service service) {
+              private static boolean startForegroundLocked(Service service) {
                   try {
                       Notification notification = buildNotificationLocked();
-                      if (notification == null) return;
+                      if (notification == null) {
+                          notification = buildFallbackNotificationLocked();
+                      }
+                      if (notification == null) return false;
                       if (Build.VERSION.SDK_INT >= 29) {
                           service.startForeground(NOTIFICATION_ID, notification,
                                   ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
                       } else {
                           service.startForeground(NOTIFICATION_ID, notification);
                       }
+                      return true;
                   } catch (Exception ex) {
                       // The service may already be foreground with this id;
                       // a plain notify still updates the showing controls.
@@ -2997,7 +3218,26 @@ jobs:
                               manager.notify(NOTIFICATION_ID, notification);
                           }
                       } catch (Exception ignored) {}
+                      return false;
                   }
+              }
+
+              /** Minimal foreground notification for the
+               *  startForegroundService contract when there is no
+               *  song yet (headset tap on a fresh install). */
+              private static Notification buildFallbackNotificationLocked() {
+                  if (appContext == null) return null;
+                  ensureChannelLocked();
+                  Notification.Builder builder =
+                          Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                                  ? new Notification.Builder(appContext, CHANNEL_ID)
+                                  : new Notification.Builder(appContext);
+                  builder.setContentTitle("VeloTone")
+                          .setSmallIcon(android.R.drawable.ic_media_play)
+                          .setOngoing(true)
+                          .setOnlyAlertOnce(true)
+                          .setShowWhen(false);
+                  return builder.build();
               }
 
               // ---- cover art ------------------------------------------------------------------
@@ -3487,13 +3727,15 @@ jobs:
               sys.exit(1)
           PYEOF
 
-      - name: Install the native lyrics alignment plugin (Vosk)
+      - name: Install the native lyrics alignment plugin (Small Vosk / Large wav2vec2)
         # AI lyrics alignment (user request 2026-12-12): the AI
         # NEVER writes lyrics — lyrics still come from LRCLIB. This
         # plugin only LISTENS to the song on-device and returns
         # timed words, which the web layer uses to re-time the
-        # downloaded lines. Models: Vosk small en-US 0.15 + Hindi
-        # 0.22 (Apache-2.0, toolkit and models), downloaded by the
+        # downloaded lines. Models (v19 choice): Small = Vosk
+        # small en-US 0.15; Large = wav2vec2-base-960h int8 ONNX
+        # forced alignment (both Apache-2.0; Hindi pack dropped),
+        # downloaded by the
         # app itself on first Lyrics use from the owner's own
         # GitHub Release assets (models-v1 release; the web upload
         # cap makes plain repo files impossible at 41-44 MB) —
@@ -3554,6 +3796,10 @@ jobs:
           import org.json.JSONObject;
           import org.vosk.Model;
           import org.vosk.Recognizer;
+          import ai.onnxruntime.OnnxTensor;
+          import ai.onnxruntime.OrtEnvironment;
+          import ai.onnxruntime.OrtSession;
+          import java.nio.FloatBuffer;
 
           /**
            * On-device lyrics alignment (Vosk). Three jobs, all
@@ -3618,12 +3864,31 @@ jobs:
                           && new File(dir, "am").exists();
               }
 
+              /** V19 model kinds: small = Vosk en pack (existing
+               *  "en" folder, so current installs keep working);
+               *  large = wav2vec2 int8 ONNX single file. */
+              private boolean isInstalledKind(String kind) {
+                  if ("large".equals(kind)) {
+                      File dir = new File(modelsRoot(), "large");
+                      File model = new File(dir, "model.onnx");
+                      return new File(dir, "installed.json").exists()
+                              && model.exists()
+                              && model.length() > 1000000;
+                  }
+                  return isInstalled("en");
+              }
+
+              private JSObject modelStateJson() {
+                  JSObject out = new JSObject();
+                  out.put("small", isInstalledKind("small"));
+                  out.put("large", isInstalledKind("large"));
+                  out.put("en", isInstalled("en"));
+                  return out;
+              }
+
               @PluginMethod
               public void getModelState(PluginCall call) {
-                  JSObject out = new JSObject();
-                  out.put("en", isInstalled("en"));
-                  out.put("hi", isInstalled("hi"));
-                  call.resolve(out);
+                  call.resolve(modelStateJson());
               }
 
               @PluginMethod
@@ -3643,24 +3908,25 @@ jobs:
                               int lastPercent = -1;
                               for (int i = 0; i < packs.length(); i++) {
                                   JSONObject pack = packs.getJSONObject(i);
-                                  String language = pack.optString("language", "");
+                                  String kind = pack.optString("kind", "");
+                                  if (kind.length() == 0) {
+                                      // Legacy field: en = small.
+                                      kind = "small";
+                                  }
                                   long bytes = pack.optLong("bytes", 0);
-                                  if (language.length() == 0 || isInstalled(language)) {
+                                  if (isInstalledKind(kind)) {
                                       done += bytes;
                                       continue;
                                   }
-                                  long got = downloadPack(
-                                          language,
+                                  long got = downloadModel(
+                                          kind,
                                           pack.optString("url", ""),
                                           pack.optString("sha256", ""),
-                                          done, total, gen);
+                                          bytes, done, total, gen);
                                   if (got < 0) {
-                                      // Cancelled: partial .part stays
-                                      // on disk and resumes next time.
-                                      JSObject out = new JSObject();
-                                      out.put("en", isInstalled("en"));
-                                      out.put("hi", isInstalled("hi"));
-                                      call.resolve(out);
+                                      // Cancelled: partial parts stay
+                                      // on disk and resume next time.
+                                      call.resolve(modelStateJson());
                                       return;
                                   }
                                   done += bytes;
@@ -3671,10 +3937,7 @@ jobs:
                                       emitProgress(percent, "download");
                                   }
                               }
-                              JSObject out = new JSObject();
-                              out.put("en", isInstalled("en"));
-                              out.put("hi", isInstalled("hi"));
-                              call.resolve(out);
+                              call.resolve(modelStateJson());
                           } catch (Exception ex) {
                               call.reject("Model download failed: " + ex.getMessage());
                           }
@@ -3719,24 +3982,287 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
-            /** Downloads one pack zip with resume; returns bytes
-               *  fetched, or -1 when cancelled. Throws on failure. */
-              private long downloadPack(String language, String urlString,
-                      String sha256, final long doneBase, final long totalBytes,
-                      final int gen)
+              /**
+               * Downloads ONE chosen model in 8 parallel range
+               * parts (owner order 2026-12-12: the old single
+               * connection ran at ~1 Mbps on a 20 Mbps line).
+               * Each part resumes from its own .partN file and
+               * retries independently; buffers are 256 KiB; the
+               * percent is honest (bytes actually on disk across
+               * all parts / total, capped at 99 until installed).
+               * Redirects are followed manually so the Range
+               * header survives GitHub's redirect to its CDN.
+               * Returns bytes fetched, or -1 when cancelled
+               * (parts stay for resume). Throws on failure.
+               * Servers that ignore Range fall back to one
+               * resumable stream.
+               */
+              private long downloadModel(final String kind,
+                      final String urlString, String sha256,
+                      long expectedBytes, final long doneBase,
+                      final long totalBytes, final int gen)
                       throws Exception {
-                  if (urlString.length() == 0) throw new Exception("empty model URL");
+                  if (urlString.length() == 0) {
+                      throw new Exception("empty model URL");
+                  }
                   File root = modelsRoot();
                   if (!root.exists()) root.mkdirs();
-                  File part = new File(root, language + ".zip.part");
-                  long existing = part.exists() ? part.length() : 0;
-                  HttpURLConnection conn = (HttpURLConnection) new URL(urlString).openConnection();
-                  conn.setConnectTimeout(30000);
-                  conn.setReadTimeout(60000);
-                  conn.setInstanceFollowRedirects(true);
-                  if (existing > 0) {
-                      conn.setRequestProperty("Range", "bytes=" + existing + "-");
+                  // Probe range support + true total (1 byte).
+                  long probedTotal = -1;
+                  HttpURLConnection probe = openRange(urlString, 0, 0);
+                  int probeCode = probe.getResponseCode();
+                  if (probeCode == 206) {
+                      String range = probe.getHeaderField("Content-Range");
+                      if (range != null) {
+                          int slash = range.lastIndexOf('/');
+                          if (slash >= 0) {
+                              try {
+                                  probedTotal = Long.parseLong(
+                                          range.substring(slash + 1).trim());
+                              } catch (Exception ignored) {}
+                          }
+                      }
                   }
+                  try { probe.disconnect(); } catch (Exception ignored) {}
+                  final long fileTotal = probedTotal > 0
+                          ? probedTotal : expectedBytes;
+                  if (probeCode != 206 || fileTotal <= 0) {
+                      return downloadSingleStream(kind, urlString, sha256,
+                              doneBase, totalBytes, gen);
+                  }
+                  final int partCount = 8;
+                  final long partSize =
+                          (fileTotal + partCount - 1) / partCount;
+                  // Seed part 0 from a legacy single-stream partial.
+                  File legacy = new File(root, "en.zip.part");
+                  File part0 = new File(root, kind + ".part0");
+                  if ("small".equals(kind) && legacy.exists()
+                          && !part0.exists()
+                          && legacy.length() <= partSize) {
+                      legacy.renameTo(part0);
+                  }
+                  final AtomicLong downloaded = new AtomicLong(0);
+                  for (int i = 0; i < partCount; i++) {
+                      File part = new File(root, kind + ".part" + i);
+                      long want = Math.min(partSize,
+                              fileTotal - i * partSize);
+                      if (part.exists()) {
+                          downloaded.addAndGet(
+                                  Math.min(part.length(), want));
+                      }
+                  }
+                  final AtomicReference<Exception> failure =
+                          new AtomicReference<Exception>(null);
+                  final AtomicBoolean cancelled = new AtomicBoolean(false);
+                  final long[] lastEmit = new long[] {0};
+                  ExecutorService pool =
+                          Executors.newFixedThreadPool(partCount);
+                  final java.util.concurrent.CountDownLatch latch =
+                          new java.util.concurrent.CountDownLatch(partCount);
+                  for (int i = 0; i < partCount; i++) {
+                      final int partIndex = i;
+                      final long start = i * partSize;
+                      final long end = Math.min(fileTotal - 1,
+                              start + partSize - 1);
+                      pool.execute(new Runnable() {
+                          @Override public void run() {
+                              backgroundPriority();
+                              try {
+                                  downloadPart(kind, urlString, partIndex,
+                                          start, end, gen, downloaded,
+                                          doneBase, totalBytes, lastEmit);
+                              } catch (Exception ex) {
+                                  if (isCancelled(gen)
+                                          || "cancelled".equals(
+                                                  ex.getMessage())) {
+                                      cancelled.set(true);
+                                  } else {
+                                      failure.compareAndSet(null, ex);
+                                  }
+                              } finally {
+                                  latch.countDown();
+                              }
+                          }
+                      });
+                  }
+                  latch.await();
+                  pool.shutdownNow();
+                  if (cancelled.get() || isCancelled(gen)) return -1;
+                  if (failure.get() != null) throw failure.get();
+                  // Assemble parts in order (256 KiB buffer).
+                  File assembled = new File(root, kind + ".assembled");
+                  FileOutputStream out = new FileOutputStream(assembled);
+                  byte[] buffer = new byte[262144];
+                  for (int i = 0; i < partCount; i++) {
+                      File part = new File(root, kind + ".part" + i);
+                      InputStream in = new FileInputStream(part);
+                      int n;
+                      while ((n = in.read(buffer)) >= 0) {
+                          out.write(buffer, 0, n);
+                      }
+                      in.close();
+                  }
+                  out.close();
+                  if (assembled.length() != fileTotal) {
+                      throw new Exception("model size mismatch: "
+                              + assembled.length() + " of " + fileTotal);
+                  }
+                  try {
+                      verifySha256(assembled, sha256);
+                  } catch (Exception shaEx) {
+                      // A corrupt part would poison every resume;
+                      // drop the parts so Try again is clean.
+                      assembled.delete();
+                      for (int i = 0; i < partCount; i++) {
+                          new File(root, kind + ".part" + i).delete();
+                      }
+                      throw shaEx;
+                  }
+                  installModelFile(kind, assembled, gen);
+                  assembled.delete();
+                  for (int i = 0; i < partCount; i++) {
+                      new File(root, kind + ".part" + i).delete();
+                  }
+                  return fileTotal;
+              }
+
+              /** One range part with resume + retry. */
+              private void downloadPart(String kind, String urlString,
+                      int partIndex, long start, long end, int gen,
+                      AtomicLong downloaded, long doneBase,
+                      long totalBytes, long[] lastEmit) throws Exception {
+                  File part = new File(modelsRoot(),
+                          kind + ".part" + partIndex);
+                  long want = end - start + 1;
+                  Exception lastError = null;
+                  for (int attempt = 0; attempt < 4; attempt++) {
+                      if (isCancelled(gen)) {
+                          throw new Exception("cancelled");
+                      }
+                      long existing = part.exists() ? part.length() : 0;
+                      if (existing > want) {
+                          part.delete();
+                          // Seeded progress counted this part as
+                          // full; uncount it so % stays honest.
+                          downloaded.addAndGet(-want);
+                          existing = 0;
+                      }
+                      if (existing >= want) return;
+                      HttpURLConnection conn = null;
+                      InputStream in = null;
+                      FileOutputStream out = null;
+                      try {
+                          conn = openRange(urlString,
+                                  start + existing, end);
+                          int code = conn.getResponseCode();
+                          if (code != 206) {
+                              throw new Exception(
+                                      "model range HTTP " + code);
+                          }
+                          in = conn.getInputStream();
+                          out = new FileOutputStream(part, existing > 0);
+                          byte[] buffer = new byte[262144];
+                          long got = existing;
+                          int n;
+                          while (got < want
+                                  && (n = in.read(buffer, 0,
+                                          (int) Math.min(buffer.length,
+                                                  want - got))) >= 0) {
+                              if (isCancelled(gen)) {
+                                  throw new Exception("cancelled");
+                              }
+                              out.write(buffer, 0, n);
+                              got += n;
+                              long total = downloaded.addAndGet(n);
+                              synchronized (lastEmit) {
+                                  if (totalBytes > 0
+                                          && total - lastEmit[0] > 524288) {
+                                      lastEmit[0] = total;
+                                      int percent = (int) Math.min(99,
+                                              (doneBase + total) * 100
+                                                      / totalBytes);
+                                      emitProgress(percent, "download");
+                                  }
+                              }
+                          }
+                          out.flush();
+                          if (got >= want) return;
+                          lastError = new Exception(
+                                  "model part short: " + got);
+                      } catch (Exception ex) {
+                          if ("cancelled".equals(ex.getMessage())) {
+                              throw ex;
+                          }
+                          lastError = ex;
+                      } finally {
+                          try { if (out != null) out.close(); }
+                          catch (Exception ignored) {}
+                          try { if (in != null) in.close(); }
+                          catch (Exception ignored) {}
+                          try {
+                              if (conn != null) conn.disconnect();
+                          } catch (Exception ignored) {}
+                      }
+                      try {
+                          Thread.sleep(600L * (attempt + 1));
+                      } catch (InterruptedException ie) {
+                          Thread.currentThread().interrupt();
+                          throw new Exception("cancelled");
+                      }
+                  }
+                  throw lastError != null ? lastError
+                          : new Exception("model part failed");
+              }
+
+              /** Opens a ranged GET, following redirects manually
+               *  so Range survives (GitHub Release -> CDN). */
+              private HttpURLConnection openRange(String urlString,
+                      long start, long end) throws Exception {
+                  String current = urlString;
+                  for (int hop = 0; hop < 6; hop++) {
+                      HttpURLConnection conn = (HttpURLConnection)
+                              new URL(current).openConnection();
+                      conn.setConnectTimeout(30000);
+                      conn.setReadTimeout(60000);
+                      conn.setInstanceFollowRedirects(false);
+                      conn.setRequestProperty("User-Agent", "VeloTone");
+                      if (end >= start) {
+                          conn.setRequestProperty("Range",
+                                  "bytes=" + start + "-" + end);
+                      } else if (start > 0) {
+                          conn.setRequestProperty("Range",
+                                  "bytes=" + start + "-");
+                      }
+                      int code = conn.getResponseCode();
+                      if (code == 301 || code == 302 || code == 303
+                              || code == 307 || code == 308) {
+                          String location =
+                                  conn.getHeaderField("Location");
+                          conn.disconnect();
+                          if (location == null) {
+                              throw new Exception(
+                                      "model redirect without location");
+                          }
+                          current = new URL(new URL(current), location)
+                                  .toString();
+                          continue;
+                      }
+                      return conn;
+                  }
+                  throw new Exception("model too many redirects");
+              }
+
+              /** Fallback when the server ignores Range: one
+               *  resumable stream (the pre-v19 behaviour). */
+              private long downloadSingleStream(String kind,
+                      String urlString, String sha256, long doneBase,
+                      long totalBytes, int gen) throws Exception {
+                  File root = modelsRoot();
+                  if (!root.exists()) root.mkdirs();
+                  File part = new File(root, kind + ".single.part");
+                  long existing = part.exists() ? part.length() : 0;
+                  HttpURLConnection conn = openRange(urlString,
+                          existing, -1);
                   int code = conn.getResponseCode();
                   boolean append = existing > 0 && code == 206;
                   if (!append && code != 200) {
@@ -3744,8 +4270,9 @@ jobs:
                   }
                   long fetched = append ? existing : 0;
                   InputStream in = conn.getInputStream();
-                  FileOutputStream out = new FileOutputStream(part, append);
-                  byte[] buffer = new byte[65536];
+                  FileOutputStream out =
+                          new FileOutputStream(part, append);
+                  byte[] buffer = new byte[262144];
                   int n;
                   long lastEmit = 0;
                   while ((n = in.read(buffer)) >= 0) {
@@ -3757,24 +4284,74 @@ jobs:
                       }
                       out.write(buffer, 0, n);
                       fetched += n;
-                      if (totalBytes > 0 && fetched - lastEmit > 262144) {
+                      if (totalBytes > 0
+                              && fetched - lastEmit > 524288) {
                           lastEmit = fetched;
-                          emitProgress((int) ((doneBase + fetched) * 100 / totalBytes), "download");
+                          emitProgress((int) Math.min(99,
+                                  (doneBase + fetched) * 100
+                                          / totalBytes), "download");
                       }
                   }
                   out.close();
                   in.close();
                   conn.disconnect();
+                  verifySha256(part, sha256);
+                  installModelFile(kind, part, gen);
+                  part.delete();
+                  return fetched;
+              }
+
+              private void verifySha256(File file, String sha256)
+                      throws Exception {
                   if (sha256 != null && sha256.length() == 64) {
-                      String actual = sha256Hex(part);
+                      String actual = sha256Hex(file);
                       if (!sha256.equalsIgnoreCase(actual)) {
-                          part.delete();
                           throw new Exception("model checksum mismatch");
                       }
                   }
-                  unzipPack(part, language, gen);
-                  part.delete();
-                  return fetched;
+              }
+
+              /** Installs a verified model file: Small unzips to
+               *  the existing "en" folder; Large is one ONNX file
+               *  in "large/model.onnx" with the same marker. */
+              private void installModelFile(String kind, File file,
+                      int gen) throws Exception {
+                  if ("large".equals(kind)) {
+                      if (file.length() < 1000000) {
+                          throw new Exception("large model too small");
+                      }
+                      File dir = new File(modelsRoot(), "large.tmp");
+                      deleteTree(dir);
+                      dir.mkdirs();
+                      File dest = new File(dir, "model.onnx");
+                      InputStream in = new FileInputStream(file);
+                      FileOutputStream out = new FileOutputStream(dest);
+                      byte[] buffer = new byte[262144];
+                      int n;
+                      while ((n = in.read(buffer)) >= 0) {
+                          if (isCancelled(gen)) {
+                              in.close();
+                              out.close();
+                              throw new Exception("cancelled");
+                          }
+                          out.write(buffer, 0, n);
+                      }
+                      in.close();
+                      out.close();
+                      File marker = new File(dir, "installed.json");
+                      FileOutputStream markerOut =
+                              new FileOutputStream(marker);
+                      markerOut.write("{}".getBytes("UTF-8"));
+                      markerOut.close();
+                      File target = new File(modelsRoot(), "large");
+                      deleteTree(target);
+                      if (!dir.renameTo(target)) {
+                          throw new Exception("model install failed");
+                      }
+                      closeLargeSession();
+                  } else {
+                      unzipPack(file, "en", gen);
+                  }
               }
 
               private String sha256Hex(File file) throws Exception {
@@ -3998,6 +4575,7 @@ jobs:
                               }
                               models.clear();
                           }
+                          closeLargeSession();
                       }
                   });
                   call.resolve();
@@ -4421,6 +4999,25 @@ jobs:
               public void align(PluginCall call) {
                   final String ref = call.getString("ref", "");
                   final String language = call.getString("language", "en");
+                  final String modelKind =
+                          call.getString("modelKind", "small");
+                  if ("large".equals(modelKind)) {
+                      final JSONObject largeOptions = call.getData();
+                      final long largeTimeout = largeOptions != null
+                              ? largeOptions.optLong("timeoutMs", 60000)
+                              : 60000;
+                      final double largeDuration = largeOptions != null
+                              ? largeOptions.optDouble("durationSec", 0)
+                              : 0;
+                      final JSONArray largeLines = largeOptions != null
+                              ? largeOptions.optJSONArray("lines") : null;
+                      final int largeGen = generation.incrementAndGet();
+                      alignLarge(call, ref, largeLines, largeDuration,
+                              largeGen,
+                              System.currentTimeMillis()
+                                      + Math.max(5000, largeTimeout));
+                      return;
+                  }
                   final JSArray grammar = call.getArray("grammar", null);
                   final JSONObject options = call.getData();
                   final long timeoutMs = options != null
@@ -5436,6 +6033,454 @@ jobs:
                   return added;
               }
 
+              // ---- Large model: wav2vec2 CTC forced alignment ----
+              //
+              // facebook/wav2vec2-base-960h int8 ONNX (Apache-2.0,
+              // English only) on ONNX Runtime Android. It NEVER
+              // transcribes freely: the downloaded lyric lines are
+              // force-aligned to the audio (CTC Viterbi over the
+              // exact lyric token sequence), in progressive parts
+              // — a 5-6 minute song splits into 5-6 parts, each
+              // part's words deposit as it finishes, the rest
+              // complete while the song plays, and a deadline
+              // returns the finished parts with complete=false
+              // instead of discarding everything. Background
+              // priority, at most 2 inference threads, session
+              // released with the other models (zero pressure
+              // when lyrics are off).
+              private OrtEnvironment largeEnv = null;
+              private OrtSession largeSession = null;
+
+              private synchronized OrtSession getLargeSession()
+                      throws Exception {
+                  if (largeSession != null) return largeSession;
+                  if (!isInstalledKind("large")) {
+                      throw new Exception("large model not installed");
+                  }
+                  File model = new File(
+                          new File(modelsRoot(), "large"), "model.onnx");
+                  largeEnv = OrtEnvironment.getEnvironment();
+                  OrtSession.SessionOptions options =
+                          new OrtSession.SessionOptions();
+                  int cores = Runtime.getRuntime().availableProcessors();
+                  options.setIntraOpNumThreads(Math.min(2, Math.max(1, cores)));
+                  options.setInterOpNumThreads(1);
+                  options.setOptimizationLevel(
+                          OrtSession.SessionOptions.OptLevel.ALL_OPT);
+                  largeSession = largeEnv.createSession(
+                          model.getAbsolutePath(), options);
+                  return largeSession;
+              }
+
+              private synchronized void closeLargeSession() {
+                  try {
+                      if (largeSession != null) largeSession.close();
+                  } catch (Exception ignored) {}
+                  largeSession = null;
+                  largeEnv = null;
+              }
+
+              /** wav2vec2-base-960h vocab id for a character, -1
+               *  when the character is not in the vocabulary. */
+              private static int wav2vecTokenId(char c) {
+                  switch (c) {
+                      case '|': return 4;
+                      case 'E': return 5;
+                      case 'T': return 6;
+                      case 'A': return 7;
+                      case 'O': return 8;
+                      case 'N': return 9;
+                      case 'I': return 10;
+                      case 'H': return 11;
+                      case 'S': return 12;
+                      case 'R': return 13;
+                      case 'D': return 14;
+                      case 'L': return 15;
+                      case 'U': return 16;
+                      case 'M': return 17;
+                      case 'W': return 18;
+                      case 'C': return 19;
+                      case 'F': return 20;
+                      case 'G': return 21;
+                      case 'Y': return 22;
+                      case 'P': return 23;
+                      case 'B': return 24;
+                      case 'V': return 25;
+                      case 'K': return 26;
+                      case 39: return 27; // apostrophe
+                      case 'X': return 28;
+                      case 'J': return 29;
+                      case 'Q': return 30;
+                      case 'Z': return 31;
+                      default: return -1;
+                  }
+              }
+
+              private static class LargeWord {
+                  String text;
+                  double primaryTime;
+                  int lineIndex;
+              }
+
+              /** Normalizes a lyric word to the model alphabet. */
+              private static String normalizeLargeWord(String raw) {
+                  StringBuilder sb = new StringBuilder();
+                  String upper = raw.toUpperCase(java.util.Locale.US);
+                  for (int i = 0; i < upper.length(); i++) {
+                      char c = upper.charAt(i);
+                      if (wav2vecTokenId(c) >= 0 && c != '|') {
+                          sb.append(c);
+                      }
+                  }
+                  return sb.toString();
+              }
+
+              private void alignLarge(final PluginCall call,
+                      final String ref, final JSONArray linesArray,
+                      final double durationSec, final int gen,
+                      final long deadlineMs) {
+                  alignExecutor.execute(new Runnable() {
+                      @Override public void run() {
+                          backgroundPriority();
+                          try {
+                              // Parse lines + words.
+                              List<LargeWord> words =
+                                      new ArrayList<LargeWord>();
+                              double maxLineTime = 0;
+                              if (linesArray != null) {
+                                  for (int i = 0;
+                                          i < linesArray.length(); i++) {
+                                      JSONObject line =
+                                              linesArray.optJSONObject(i);
+                                      if (line == null) continue;
+                                      String text =
+                                              line.optString("text", "");
+                                      double time =
+                                              line.optDouble("time", 0);
+                                      maxLineTime = Math.max(
+                                              maxLineTime, time);
+                                      for (String raw
+                                              : text.split("\\s+")) {
+                                          String norm =
+                                                  normalizeLargeWord(raw);
+                                          if (norm.length() == 0) continue;
+                                          LargeWord word = new LargeWord();
+                                          word.text = norm;
+                                          word.primaryTime = time;
+                                          word.lineIndex = i;
+                                          words.add(word);
+                                      }
+                                  }
+                              }
+                              if (words.isEmpty()) {
+                                  throw new Exception("no lyric words");
+                              }
+                              // Decode the whole song to 16 kHz mono
+                              // (Android MediaExtractor/MediaCodec,
+                              // software codec, background priority).
+                              long planned = durationSec > 0
+                                      ? (long) (durationSec
+                                              * ALIGN_SAMPLE_RATE)
+                                      : (long) ALIGN_SAMPLE_RATE * 240;
+                              planned = Math.min(planned,
+                                      ALIGN_MAX_SAMPLES);
+                              Pcm pcm = new Pcm((int) Math.min(
+                                      ALIGN_MAX_SAMPLES,
+                                      planned + ALIGN_SAMPLE_RATE));
+                              AlignRun run = new AlignRun(pcm, planned);
+                              run.heartbeat();
+                              try {
+                                  decodeIntoPcm(ref, gen, deadlineMs,
+                                          durationSec, pcm, run);
+                                  pcm.finish(null);
+                              } catch (Exception ex) {
+                                  pcm.finish(isCancelled(gen)
+                                          ? "cancelled" : ex.getMessage());
+                              }
+                              if (isCancelled(gen)) {
+                                  throw new Exception("cancelled");
+                              }
+                              if (pcm.count == 0) {
+                                  throw new Exception(
+                                          pcm.decodeError != null
+                                                  ? pcm.decodeError
+                                                  : "no audio decoded");
+                              }
+                              double songSec = pcm.count
+                                      / (double) ALIGN_SAMPLE_RATE;
+                              if (durationSec > 0) {
+                                  songSec = Math.max(songSec,
+                                          Math.min(durationSec,
+                                                  songSec + 2));
+                              }
+                              // Plain lyrics carry synthetic times:
+                              // distribute words by order instead.
+                              boolean syntheticTimes =
+                                      maxLineTime < songSec * 0.4;
+                              if (syntheticTimes) {
+                                  for (int i = 0; i < words.size(); i++) {
+                                      words.get(i).primaryTime = songSec
+                                              * i / words.size();
+                                  }
+                              }
+                              OrtSession session = getLargeSession();
+                              // Progressive parts: ~60 s each, so a
+                              // 5-6 minute song is 5-6 parts.
+                              int partCount = (int) Math.max(1,
+                                      Math.min(6, Math.ceil(
+                                              songSec / 60.0)));
+                              JSONArray allWords = new JSONArray();
+                              boolean complete = true;
+                              for (int part = 0; part < partCount;
+                                      part++) {
+                                  if (isCancelled(gen)) {
+                                      throw new Exception("cancelled");
+                                  }
+                                  if (System.currentTimeMillis()
+                                          > deadlineMs) {
+                                      complete = false;
+                                      break;
+                                  }
+                                  double partStart =
+                                          songSec * part / partCount;
+                                  double partEnd = songSec
+                                          * (part + 1) / partCount;
+                                  List<LargeWord> partWords =
+                                          new ArrayList<LargeWord>();
+                                  for (LargeWord word : words) {
+                                      if (word.primaryTime >= partStart
+                                              && (part == partCount - 1
+                                                      || word.primaryTime
+                                                              < partEnd)) {
+                                          partWords.add(word);
+                                      }
+                                  }
+                                  if (!partWords.isEmpty()) {
+                                      JSONArray partResult =
+                                              alignLargePart(session, pcm,
+                                                      partWords, partStart,
+                                                      partEnd, songSec,
+                                                      gen, deadlineMs);
+                                      for (int i = 0;
+                                              i < partResult.length();
+                                              i++) {
+                                          allWords.put(
+                                                  partResult.getJSONObject(i));
+                                      }
+                                      // Deposit this part at once.
+                                      int percent = (int) Math.min(99,
+                                              (part + 1) * 100 / partCount);
+                                      emitAlignProgress(percent,
+                                              "recognize", 100, percent,
+                                              partResult, false);
+                                  }
+                              }
+                              JSObject out = new JSObject();
+                              out.put("words", allWords);
+                              out.put("mode", "large");
+                              out.put("complete", complete);
+                              call.resolve(out);
+                          } catch (Exception ex) {
+                              call.reject("Alignment failed: "
+                                      + ex.getMessage());
+                          }
+                      }
+                  });
+              }
+
+              /** One progressive part: ONNX emissions over the
+               *  part window (2 s overlap each side) + CTC
+               *  Viterbi forced alignment of the part's words. */
+              private JSONArray alignLargePart(OrtSession session,
+                      Pcm pcm, List<LargeWord> partWords,
+                      double partStart, double partEnd, double songSec,
+                      int gen, long deadlineMs) throws Exception {
+                  double windowStart = Math.max(0, partStart - 2);
+                  double windowEnd = Math.min(songSec, partEnd + 2);
+                  int sampleStart = (int) (windowStart
+                          * ALIGN_SAMPLE_RATE);
+                  int sampleEnd = Math.min(pcm.count,
+                          (int) (windowEnd * ALIGN_SAMPLE_RATE));
+                  int sampleCount = Math.max(0, sampleEnd - sampleStart);
+                  if (sampleCount < ALIGN_SAMPLE_RATE / 2) {
+                      return new JSONArray();
+                  }
+                  // wav2vec2 feature extraction: zero-mean,
+                  // unit-variance over the window.
+                  float[] input = new float[sampleCount];
+                  double mean = 0;
+                  for (int i = 0; i < sampleCount; i++) {
+                      input[i] = pcm.samples[sampleStart + i] / 32768f;
+                      mean += input[i];
+                  }
+                  mean /= sampleCount;
+                  double variance = 0;
+                  for (int i = 0; i < sampleCount; i++) {
+                      double d = input[i] - mean;
+                      variance += d * d;
+                  }
+                  double std = Math.sqrt(variance / sampleCount);
+                  if (std < 1e-5) std = 1e-5;
+                  for (int i = 0; i < sampleCount; i++) {
+                      input[i] = (float) ((input[i] - mean) / std);
+                  }
+                  // Token sequence: letters with '|' between words.
+                  List<Integer> tokens = new ArrayList<Integer>();
+                  List<Integer> tokenWord = new ArrayList<Integer>();
+                  for (int w = 0; w < partWords.size(); w++) {
+                      if (w > 0) {
+                          tokens.add(4);
+                          tokenWord.add(-1);
+                      }
+                      String text = partWords.get(w).text;
+                      for (int i = 0; i < text.length(); i++) {
+                          int id = wav2vecTokenId(text.charAt(i));
+                          if (id >= 0) {
+                              tokens.add(id);
+                              tokenWord.add(w);
+                          }
+                      }
+                  }
+                  if (tokens.isEmpty()) return new JSONArray();
+                  float[][] emissions = runWav2vec(session, input);
+                  if (emissions.length == 0) return new JSONArray();
+                  return ctcForceAlign(emissions, tokens, tokenWord,
+                          partWords, windowStart);
+              }
+
+              /** Runs the ONNX model; returns log-softmax
+               *  emissions [frames][32], 20 ms per frame. */
+              private float[][] runWav2vec(OrtSession session,
+                      float[] input) throws Exception {
+                  String inputName = session.getInputNames()
+                          .iterator().next();
+                  OnnxTensor tensor = OnnxTensor.createTensor(
+                          largeEnv, FloatBuffer.wrap(input),
+                          new long[] {1, input.length});
+                  OrtSession.Result result = null;
+                  try {
+                      result = session.run(java.util.Collections
+                              .singletonMap(inputName, tensor));
+                      Object value = result.get(0).getValue();
+                      float[][][] logits = (float[][][]) value;
+                      float[][] frames = logits[0];
+                      for (int t = 0; t < frames.length; t++) {
+                          float max = Float.NEGATIVE_INFINITY;
+                          for (float v : frames[t]) {
+                              if (v > max) max = v;
+                          }
+                          double sum = 0;
+                          for (float v : frames[t]) {
+                              sum += Math.exp(v - max);
+                          }
+                          float logSum = (float) (max + Math.log(sum));
+                          for (int i = 0; i < frames[t].length; i++) {
+                              frames[t][i] -= logSum;
+                          }
+                      }
+                      return frames;
+                  } finally {
+                      try {
+                          if (result != null) result.close();
+                      } catch (Exception ignored) {}
+                      try { tensor.close(); } catch (Exception ignored) {}
+                  }
+              }
+
+              /** CTC Viterbi: blank-interleaved token states,
+               *  stay / next / skip-blank transitions. Word
+               *  confidence is the mean posterior of its letters. */
+              private JSONArray ctcForceAlign(float[][] emissions,
+                      List<Integer> tokens, List<Integer> tokenWord,
+                      List<LargeWord> partWords, double windowStart)
+                      throws Exception {
+                  int frames = emissions.length;
+                  int tokenCount = tokens.size();
+                  int states = tokenCount * 2 + 1;
+                  final float NEG = -1e18f;
+                  float[] prev = new float[states];
+                  float[] curr = new float[states];
+                  Arrays.fill(prev, NEG);
+                  prev[0] = emissions[0][0];
+                  if (states > 1) prev[1] = emissions[0][tokens.get(0)];
+                  byte[][] back = new byte[frames][states];
+                  for (int t = 1; t < frames; t++) {
+                      Arrays.fill(curr, NEG);
+                      for (int state = 0; state < states; state++) {
+                          int tokenId = state % 2 == 0
+                                  ? 0 : tokens.get(state / 2);
+                          float emit = emissions[t][tokenId];
+                          float best = prev[state];
+                          byte choice = 0;
+                          if (state >= 1 && prev[state - 1] > best) {
+                              best = prev[state - 1];
+                              choice = 1;
+                          }
+                          if (state >= 2 && state % 2 == 1) {
+                              int prevToken = tokens.get(state / 2 - 1);
+                              if (prevToken != tokenId
+                                      && prev[state - 2] > best) {
+                                  best = prev[state - 2];
+                                  choice = 2;
+                              }
+                          }
+                          curr[state] = best + emit;
+                          back[t][state] = choice;
+                      }
+                      float[] swap = prev;
+                      prev = curr;
+                      curr = swap;
+                  }
+                  int state = states - 1;
+                  if (states >= 2 && prev[states - 2] > prev[states - 1]) {
+                      state = states - 2;
+                  }
+                  int[] stateAtFrame = new int[frames];
+                  for (int t = frames - 1; t >= 0; t--) {
+                      stateAtFrame[t] = state;
+                      if (t > 0) {
+                          state = state - back[t][state];
+                          if (state < 0) state = 0;
+                      }
+                  }
+                  // Word spans from letter-state frames.
+                  int wordCount = partWords.size();
+                  double[] wordStart = new double[wordCount];
+                  double[] wordEnd = new double[wordCount];
+                  double[] wordLogSum = new double[wordCount];
+                  int[] wordFrames = new int[wordCount];
+                  Arrays.fill(wordStart, -1);
+                  for (int t = 0; t < frames; t++) {
+                      int st = stateAtFrame[t];
+                      if (st % 2 == 0) continue;
+                      int tokenIndex = st / 2;
+                      int w = tokenWord.get(tokenIndex);
+                      if (w < 0) continue;
+                      double time = windowStart + t * 0.02;
+                      if (wordStart[w] < 0) wordStart[w] = time;
+                      wordEnd[w] = time + 0.02;
+                      wordLogSum[w] += emissions[t][tokens.get(tokenIndex)];
+                      wordFrames[w] += 1;
+                  }
+                  JSONArray out = new JSONArray();
+                  for (int w = 0; w < wordCount; w++) {
+                      if (wordStart[w] < 0 || wordFrames[w] == 0) continue;
+                      double conf = Math.exp(
+                              wordLogSum[w] / wordFrames[w]);
+                      conf = Math.max(0.05, Math.min(0.99, conf));
+                      JSONObject item = new JSONObject();
+                      item.put("word",
+                              partWords.get(w).text.toLowerCase(
+                                      java.util.Locale.US));
+                      item.put("start", wordStart[w]);
+                      item.put("end", Math.max(wordEnd[w],
+                              wordStart[w] + 0.05));
+                      item.put("conf", conf);
+                      out.put(item);
+                  }
+                  return out;
+              }
+
           }
 
           '''
@@ -5473,6 +6518,25 @@ jobs:
                   1)
               changed = True
               print("Vosk Android library added to app/build.gradle")
+          if "onnxruntime-android" not in gradle:
+              anchor = "dependencies {"
+              if anchor not in gradle:
+                  print("ERROR: dependencies block not found in app/build.gradle")
+                  sys.exit(1)
+              gradle = gradle.replace(
+                  anchor,
+                  anchor + "\n    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0'",
+                  1)
+              changed = True
+              print("ONNX Runtime Android added to app/build.gradle")
+          # V19 version stamp: versionCode/versionName 19 so every
+          # APK states its version and installs over the previous.
+          import re as _re
+          gradle, _n = _re.subn(r"versionCode\s+\d+", "versionCode 19", gradle, count=1)
+          gradle, _n2 = _re.subn(r'versionName\s+"[^"]*"', 'versionName "19"', gradle, count=1)
+          if _n or _n2:
+              changed = True
+              print("versionCode/versionName set to 19")
           if "abiFilters" not in gradle:
               anchor = "defaultConfig {"
               if anchor not in gradle:
@@ -5497,6 +6561,411 @@ jobs:
                   print("ERROR: registerPlugin(" + plugin_name + ".class); missing from MainActivity.java")
                   sys.exit(1)
           print("All plugin registrations verified in MainActivity.java")
+          PYEOF
+
+      - name: Install the native spectrum plugin (animation reactivity)
+        # V19: playback is native, so the animation cannot tap a
+        # WebAudio analyser, and Android's Visualizer would need
+        # the RECORD_AUDIO microphone permission. Instead this
+        # plugin decodes the song's original file once with
+        # Android's built-in MediaExtractor/MediaCodec, computes
+        # 64 log-spaced band energies every 50 ms, caches the
+        # small envelope per song, and the web layer samples it
+        # by the native playback position. No permission, no
+        # handback, zero work while the animation is off.
+        run: |
+          python3 - <<'PYEOF'
+          import os, sys
+          pkg_dir = "android/app/src/main/java/com/velotone/offlineapp"
+          os.makedirs(pkg_dir, exist_ok=True)
+          plugin_source = r'''package com.velotone.offlineapp;
+
+          import android.media.AudioFormat;
+          import android.media.MediaCodec;
+          import android.media.MediaExtractor;
+          import android.media.MediaFormat;
+          import android.net.Uri;
+          import android.os.Process;
+          import android.util.Base64;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.nio.ByteBuffer;
+          import java.nio.ByteOrder;
+          import java.security.MessageDigest;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          @CapacitorPlugin(name = "Spectrum")
+          public class SpectrumPlugin extends Plugin {
+              private static final int BANDS = 64;
+              private static final int FFT_SIZE = 2048;
+              private static final int FRAME_MS = 50;
+              private final ExecutorService executor =
+                      Executors.newSingleThreadExecutor();
+
+              @PluginMethod
+              public void getSpectrum(final PluginCall call) {
+                  final String ref = call.getString("ref", "");
+                  if (ref == null || ref.length() == 0) {
+                      call.resolve(new JSObject());
+                      return;
+                  }
+                  executor.execute(new Runnable() {
+                      @Override public void run() {
+                          try {
+                              Process.setThreadPriority(
+                                      Process.THREAD_PRIORITY_BACKGROUND);
+                          } catch (Exception ignored) {}
+                          try {
+                              JSObject out = spectrumFor(ref);
+                              call.resolve(out);
+                          } catch (Exception ex) {
+                              call.resolve(new JSObject());
+                          }
+                      }
+                  });
+              }
+
+              private File cacheFile(String ref) throws Exception {
+                  File dir = new File(getContext().getCacheDir(), "spectrum");
+                  if (!dir.exists()) dir.mkdirs();
+                  MessageDigest digest = MessageDigest.getInstance("SHA-1");
+                  byte[] hash = digest.digest(ref.getBytes("UTF-8"));
+                  StringBuilder sb = new StringBuilder();
+                  for (byte b : hash) sb.append(String.format("%02x", b));
+                  return new File(dir, sb.toString() + ".bin");
+              }
+
+              private JSObject spectrumFor(String ref) throws Exception {
+                  File cache = cacheFile(ref);
+                  byte[] bands;
+                  int frames;
+                  double durationSec;
+                  if (cache.exists() && cache.length() > 16) {
+                      byte[] raw = readAll(cache);
+                      frames = ((raw[0] & 0xff) << 24)
+                              | ((raw[1] & 0xff) << 16)
+                              | ((raw[2] & 0xff) << 8)
+                              | (raw[3] & 0xff);
+                      durationSec = frames * FRAME_MS / 1000.0;
+                      bands = new byte[frames * BANDS];
+                      System.arraycopy(raw, 4, bands, 0,
+                              Math.min(bands.length, raw.length - 4));
+                  } else {
+                      float[] mono = decodeMono(ref);
+                      if (mono.length == 0) return new JSObject();
+                      int sampleRate = lastSampleRate;
+                      durationSec = mono.length / (double) sampleRate;
+                      int hop = Math.max(1, sampleRate * FRAME_MS / 1000);
+                      frames = Math.max(1, mono.length / hop);
+                      bands = new byte[frames * BANDS];
+                      double[] window = new double[FFT_SIZE];
+                      for (int i = 0; i < FFT_SIZE; i++) {
+                          window[i] = 0.5 - 0.5 * Math.cos(
+                                  2 * Math.PI * i / (FFT_SIZE - 1));
+                      }
+                      double[] re = new double[FFT_SIZE];
+                      double[] im = new double[FFT_SIZE];
+                      for (int frame = 0; frame < frames; frame++) {
+                          int center = frame * hop + hop / 2;
+                          int start = center - FFT_SIZE / 2;
+                          for (int i = 0; i < FFT_SIZE; i++) {
+                              int idx = start + i;
+                              double sample = idx >= 0 && idx < mono.length
+                                      ? mono[idx] : 0;
+                              re[i] = sample * window[i];
+                              im[i] = 0;
+                          }
+                          fft(re, im);
+                          for (int band = 0; band < BANDS; band++) {
+                              double f0 = 30 * Math.pow(16000.0 / 30,
+                                      band / (double) BANDS);
+                              double f1 = 30 * Math.pow(16000.0 / 30,
+                                      (band + 1) / (double) BANDS);
+                              int bin0 = Math.max(1, (int) (f0
+                                      * FFT_SIZE / sampleRate));
+                              int bin1 = Math.min(FFT_SIZE / 2 - 1,
+                                      Math.max(bin0 + 1, (int) (f1
+                                              * FFT_SIZE / sampleRate)));
+                              double sum = 0;
+                              double peak = 0;
+                              for (int bin = bin0; bin < bin1; bin++) {
+                                  double mag = Math.sqrt(
+                                          re[bin] * re[bin]
+                                                  + im[bin] * im[bin])
+                                          / (FFT_SIZE / 2.0);
+                                  sum += mag;
+                                  if (mag > peak) peak = mag;
+                              }
+                              double value = sum / (bin1 - bin0) * 0.62
+                                      + peak * 0.38;
+                              double db = 20 * Math.log10(
+                                      Math.max(1e-6, value));
+                              double mapped = (db + 78) / 64.0;
+                              int byteValue = (int) Math.round(
+                                      Math.max(0, Math.min(1, mapped))
+                                              * 255);
+                              bands[frame * BANDS + band] =
+                                      (byte) byteValue;
+                          }
+                      }
+                      byte[] raw = new byte[4 + bands.length];
+                      raw[0] = (byte) (frames >>> 24);
+                      raw[1] = (byte) (frames >>> 16);
+                      raw[2] = (byte) (frames >>> 8);
+                      raw[3] = (byte) frames;
+                      System.arraycopy(bands, 0, raw, 4, bands.length);
+                      File tmp = new File(cache.getAbsolutePath() + ".tmp");
+                      FileOutputStream out = new FileOutputStream(tmp);
+                      out.write(raw);
+                      out.close();
+                      tmp.renameTo(cache);
+                  }
+                  JSObject result = new JSObject();
+                  result.put("bandsBase64",
+                          Base64.encodeToString(bands, Base64.NO_WRAP));
+                  result.put("frames", frames);
+                  result.put("frameMs", FRAME_MS);
+                  result.put("durationSec", durationSec);
+                  return result;
+              }
+
+              private byte[] readAll(File file) throws Exception {
+                  FileInputStream in = new FileInputStream(file);
+                  byte[] raw = new byte[(int) file.length()];
+                  int read = 0;
+                  while (read < raw.length) {
+                      int n = in.read(raw, read, raw.length - read);
+                      if (n < 0) break;
+                      read += n;
+                  }
+                  in.close();
+                  return raw;
+              }
+
+              private int lastSampleRate = 44100;
+
+              /** Decodes the original file to mono float PCM at
+               *  its native rate with Android's built-in codec. */
+              private float[] decodeMono(String ref) throws Exception {
+                  MediaExtractor extractor = new MediaExtractor();
+                  MediaCodec codec = null;
+                  try {
+                      if (ref.startsWith("content://")) {
+                          extractor.setDataSource(getContext(),
+                                  Uri.parse(ref), null);
+                      } else if (ref.startsWith("file://")) {
+                          String path = Uri.parse(ref).getPath();
+                          extractor.setDataSource(
+                                  path != null ? path : ref);
+                      } else {
+                          extractor.setDataSource(ref);
+                      }
+                      int track = -1;
+                      MediaFormat format = null;
+                      for (int i = 0; i < extractor.getTrackCount(); i++) {
+                          MediaFormat candidate =
+                                  extractor.getTrackFormat(i);
+                          String mime = candidate.getString(
+                                  MediaFormat.KEY_MIME);
+                          if (mime != null && mime.startsWith("audio/")) {
+                              track = i;
+                              format = candidate;
+                              break;
+                          }
+                      }
+                      if (track < 0 || format == null) return new float[0];
+                      extractor.selectTrack(track);
+                      String mime = format.getString(MediaFormat.KEY_MIME);
+                      try {
+                          format.setInteger(MediaFormat.KEY_PCM_ENCODING,
+                                  AudioFormat.ENCODING_PCM_16BIT);
+                      } catch (Exception ignored) {}
+                      codec = MediaCodec.createDecoderByType(mime);
+                      codec.configure(format, null, null, 0);
+                      codec.start();
+                      int sampleRate = format.containsKey(
+                              MediaFormat.KEY_SAMPLE_RATE)
+                              ? format.getInteger(
+                                      MediaFormat.KEY_SAMPLE_RATE)
+                              : 44100;
+                      int channels = format.containsKey(
+                              MediaFormat.KEY_CHANNEL_COUNT)
+                              ? format.getInteger(
+                                      MediaFormat.KEY_CHANNEL_COUNT)
+                              : 2;
+                      lastSampleRate = sampleRate;
+                      long durationUs = format.containsKey(
+                              MediaFormat.KEY_DURATION)
+                              ? format.getLong(MediaFormat.KEY_DURATION) : 0;
+                      int capacity = durationUs > 0
+                              ? (int) Math.min(sampleRate * 60 * 20,
+                                      durationUs * sampleRate / 1000000 + sampleRate)
+                              : sampleRate * 240;
+                      float[] mono = new float[Math.max(sampleRate, capacity)];
+                      int count = 0;
+                      MediaCodec.BufferInfo info =
+                              new MediaCodec.BufferInfo();
+                      boolean inputEos = false;
+                      boolean outputEos = false;
+                      int pcmEncoding = AudioFormat.ENCODING_PCM_16BIT;
+                      while (!outputEos) {
+                          if (!inputEos) {
+                              int inIdx = codec.dequeueInputBuffer(5000);
+                              if (inIdx >= 0) {
+                                  ByteBuffer inBuf =
+                                          codec.getInputBuffer(inIdx);
+                                  int size = inBuf != null
+                                          ? extractor.readSampleData(inBuf, 0)
+                                          : -1;
+                                  if (size < 0) {
+                                      codec.queueInputBuffer(inIdx, 0, 0, 0,
+                                              MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                                      inputEos = true;
+                                  } else {
+                                      codec.queueInputBuffer(inIdx, 0, size,
+                                              extractor.getSampleTime(), 0);
+                                      extractor.advance();
+                                  }
+                              }
+                          }
+                          int outIdx = codec.dequeueOutputBuffer(info, 5000);
+                          if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                              MediaFormat outFormat = codec.getOutputFormat();
+                              if (outFormat.containsKey(
+                                      MediaFormat.KEY_SAMPLE_RATE)) {
+                                  sampleRate = outFormat.getInteger(
+                                          MediaFormat.KEY_SAMPLE_RATE);
+                                  lastSampleRate = sampleRate;
+                              }
+                              if (outFormat.containsKey(
+                                      MediaFormat.KEY_CHANNEL_COUNT)) {
+                                  channels = outFormat.getInteger(
+                                          MediaFormat.KEY_CHANNEL_COUNT);
+                              }
+                              if (outFormat.containsKey(
+                                      MediaFormat.KEY_PCM_ENCODING)) {
+                                  pcmEncoding = outFormat.getInteger(
+                                          MediaFormat.KEY_PCM_ENCODING);
+                              }
+                              continue;
+                          }
+                          if (outIdx < 0) continue;
+                          ByteBuffer outBuf = codec.getOutputBuffer(outIdx);
+                          if (outBuf != null && info.size > 0) {
+                              outBuf.position(info.offset);
+                              outBuf.limit(info.offset + info.size);
+                              outBuf.order(ByteOrder.LITTLE_ENDIAN);
+                              int bytesPerSample = pcmEncoding
+                                      == AudioFormat.ENCODING_PCM_FLOAT
+                                              ? 4 : 2;
+                              int sampleFrames = info.size
+                                      / (bytesPerSample
+                                              * Math.max(1, channels));
+                              if (count + sampleFrames > mono.length) {
+                                  float[] bigger = new float[Math.max(
+                                          mono.length * 2,
+                                          count + sampleFrames)];
+                                  System.arraycopy(mono, 0, bigger, 0, count);
+                                  mono = bigger;
+                              }
+                              for (int i = 0; i < sampleFrames; i++) {
+                                  double sum = 0;
+                                  for (int ch = 0; ch < channels; ch++) {
+                                      if (bytesPerSample == 4) {
+                                          sum += outBuf.getFloat();
+                                      } else {
+                                          sum += outBuf.getShort() / 32768.0;
+                                      }
+                                  }
+                                  mono[count++] = (float) (sum
+                                          / Math.max(1, channels));
+                              }
+                          }
+                          codec.releaseOutputBuffer(outIdx, false);
+                          if ((info.flags
+                                  & MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                  != 0) {
+                              outputEos = true;
+                          }
+                      }
+                      float[] result = new float[count];
+                      System.arraycopy(mono, 0, result, 0, count);
+                      return result;
+                  } finally {
+                      try {
+                          if (codec != null) {
+                              codec.stop();
+                              codec.release();
+                          }
+                      } catch (Exception ignored) {}
+                      try { extractor.release(); } catch (Exception ignored) {}
+                  }
+              }
+
+              /** Iterative radix-2 FFT (2048 points). */
+              private static void fft(double[] re, double[] im) {
+                  int n = re.length;
+                  for (int i = 1, j = 0; i < n; i++) {
+                      int bit = n >> 1;
+                      for (; (j & bit) != 0; bit >>= 1) j ^= bit;
+                      j ^= bit;
+                      if (i < j) {
+                          double tmp = re[i]; re[i] = re[j]; re[j] = tmp;
+                          tmp = im[i]; im[i] = im[j]; im[j] = tmp;
+                      }
+                  }
+                  for (int len = 2; len <= n; len <<= 1) {
+                      double angle = -2 * Math.PI / len;
+                      double wRe = Math.cos(angle);
+                      double wIm = Math.sin(angle);
+                      for (int i = 0; i < n; i += len) {
+                          double curRe = 1;
+                          double curIm = 0;
+                          for (int j = 0; j < len / 2; j++) {
+                              int u = i + j;
+                              int v = i + j + len / 2;
+                              double vRe = re[v] * curRe - im[v] * curIm;
+                              double vIm = re[v] * curIm + im[v] * curRe;
+                              re[v] = re[u] - vRe;
+                              im[v] = im[u] - vIm;
+                              re[u] += vRe;
+                              im[u] += vIm;
+                              double nextRe = curRe * wRe - curIm * wIm;
+                              curIm = curRe * wIm + curIm * wRe;
+                              curRe = nextRe;
+                          }
+                      }
+                  }
+              }
+          }
+
+          '''
+          with open(os.path.join(pkg_dir, "SpectrumPlugin.java"), "w", encoding="utf-8") as f:
+              f.write(plugin_source)
+          print("SpectrumPlugin.java written")
+          main_path = os.path.join(pkg_dir, "MainActivity.java")
+          with open(main_path, "r", encoding="utf-8") as f:
+              main_src = f.read()
+          if "registerPlugin(SpectrumPlugin.class);" in main_src:
+              print("SpectrumPlugin already registered in MainActivity.java")
+          elif "registerPlugin(AlignmentPlugin.class);" in main_src:
+              new_src = main_src.replace(
+                  "registerPlugin(AlignmentPlugin.class);",
+                  "registerPlugin(AlignmentPlugin.class);\n        registerPlugin(SpectrumPlugin.class);",
+                  1)
+              with open(main_path, "w", encoding="utf-8") as f:
+                  f.write(new_src)
+              print("SpectrumPlugin registered in MainActivity.java")
+          else:
+              print("ERROR: could not patch MainActivity.java to register SpectrumPlugin")
+              sys.exit(1)
           PYEOF
 
       - name: Inject the AdMob App ID, media permissions and background-playback permissions into AndroidManifest.xml
