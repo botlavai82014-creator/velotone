@@ -1,0 +1,18 @@
+name: Upload AI model to release
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download fp16 model
+        run: |
+          curl -L -o wav2vec2-base-960h-fp16.onnx https://huggingface.co/Xenova/wav2vec2-base-960h/resolve/main/onnx/model_fp16.onnx
+          ls -lh wav2vec2-base-960h-fp16.onnx
+          sha256sum wav2vec2-base-960h-fp16.onnx
+      - name: Upload to models-v1 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload models-v1 wav2vec2-base-960h-fp16.onnx --repo ${{ github.repository }} --clobber
