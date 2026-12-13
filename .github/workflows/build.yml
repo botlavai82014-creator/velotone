@@ -1280,6 +1280,31 @@ jobs:
               private static MediaSession session = null;
               private static Equalizer equalizer = null;
               private static BassBoost bassBoost = null;
+              // V24 audio-quality rework (owner report 2026-12-13:
+              // quality below Poweramp, EQ adds a repetitive extra
+              // sound at strong settings, bass boost dead/weak):
+              // - ONE stable audio session for the engine's whole
+              //   life. Every MediaPlayer is put on it before
+              //   prepare, so the Equalizer/BassBoost are created
+              //   once and survive track changes instead of being
+              //   torn down and recreated per song.
+              // - Last-applied caches make applyEffectsLocked()
+              //   idempotent: a slider drag (or a mirror update)
+              //   that changes nothing touches no hardware. Before
+              //   v24 every tick re-set every band and re-enabled
+              //   both effects, twice per tick (settings command +
+              //   mirror), which glitched audibly on Samsung.
+              // - EQ and bass fail independently; one throwing
+              //   never releases the other (the old shared catch
+              //   released BOTH, so one bad call killed bass).
+              private static int audioSessionId = -1;
+              private static short[] appliedBandLevels = null;
+              private static boolean appliedEqEnabled = false;
+              private static int appliedBassStrength = -1;
+              private static boolean appliedBassEnabled = false;
+              private static boolean eqFailed = false;
+              private static boolean bassFailed = false;
+              private static boolean bassStrengthSupported = true;
               private static Bitmap coverBitmap = null;
               private static String coverForRef = "";
               // Cover-art sequence guard (2026-12-12 stale-cover +
@@ -2213,6 +2238,7 @@ jobs:
                           }
                           persistHandler.removeCallbacks(persistTick);
                           releasePlayerLocked();
+                          releaseEffectsLocked();
                           releaseSessionLocked();
                           unregisterNoisyReceiverLocked();
                           abandonFocusLocked();
@@ -2705,6 +2731,20 @@ jobs:
                               .setUsage(AudioAttributes.USAGE_MEDIA)
                               .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                               .build());
+                      // V24: every player joins the engine's ONE
+                      // stable audio session before prepare, so the
+                      // Equalizer/BassBoost created once on that
+                      // session apply to every song with no
+                      // teardown/recreate between tracks. A failed
+                      // effect gets one fresh retry per song.
+                      eqFailed = false;
+                      bassFailed = false;
+                      int sessionId = stableSessionIdLocked();
+                      if (sessionId > 0) {
+                          try {
+                              player.setAudioSessionId(sessionId);
+                          } catch (Exception ignored) {}
+                      }
                       if (track.ref.startsWith("content://")) {
                           player.setDataSource(appContext, Uri.parse(track.ref));
                       } else if (track.ref.startsWith("file://")) {
@@ -2913,7 +2953,12 @@ jobs:
               }
 
               private static void releasePlayerLocked() {
-                  releaseEffectsLocked();
+                  // V24: effects are NOT released here. They live on
+                  // the engine's stable audio session and survive
+                  // track changes/handback; only an explicit full
+                  // stop (stopAndClear) releases them. Recreating
+                  // them per song was part of the quality/glitch
+                  // problem.
                   if (player != null) {
                       try {
                           player.reset();
@@ -2926,74 +2971,217 @@ jobs:
                   prepared = false;
               }
 
-              // ---- effects (EQ + bass, mirroring the web graph approximately) -----------
+              // ---- effects (EQ + bass on the stable session) ---------------------
+              // V24 engineering, Poweramp-style gain staging with
+              // Android's own audiofx (native-systems rule):
+              // - Effects live on ONE stable session, created once,
+              //   updated only when a value actually changes.
+              // - UI band gains are interpolated in log-frequency
+              //   onto the device bands (smooth response, no step
+              //   jumps between neighbouring bands).
+              // - A partial preamp compensation (applyVolumeLocked)
+              //   buys headroom so strong EQ/bass never clips into
+              //   the repetitive thump the owner heard; only a
+              //   fraction is offset, so loudness does not drop.
+              // - Bass uses a stronger strength curve; if the
+              //   device BassBoost is missing/unsupported, the same
+              //   slider drives a low-band shelf through the
+              //   Equalizer instead, so bass always does something
+              //   real. MODIFY_AUDIO_SETTINGS is declared in the
+              //   manifest (missing before v24 — audiofx control
+              //   requires it, a prime suspect for dead bass).
 
-              private static int effectsSessionId = -1;
+              /** The engine's one audio session, generated once. */
+              private static int stableSessionIdLocked() {
+                  if (audioSessionId <= 0 && appContext != null) {
+                      try {
+                          AudioManager manager = (AudioManager)
+                                  appContext.getSystemService(
+                                          Context.AUDIO_SERVICE);
+                          if (manager != null) {
+                              audioSessionId = manager.generateAudioSessionId();
+                          }
+                      } catch (Exception ignored) {}
+                  }
+                  return audioSessionId;
+              }
+
+              /** UI gain (dB) at a device band centre, log-frequency
+               *  interpolated between the five UI bands. */
+              private static double interpolatedGainDb(int centerHz) {
+                  if (centerHz <= EQ_FREQS_HZ[0]) {
+                      return clampDb(eqGains[0]);
+                  }
+                  int last = EQ_FREQS_HZ.length - 1;
+                  if (centerHz >= EQ_FREQS_HZ[last]) {
+                      return clampDb(eqGains[last]);
+                  }
+                  for (int i = 0; i < last; i++) {
+                      if (centerHz <= EQ_FREQS_HZ[i + 1]) {
+                          double t = (Math.log(centerHz)
+                                  - Math.log(EQ_FREQS_HZ[i]))
+                                  / (Math.log(EQ_FREQS_HZ[i + 1])
+                                  - Math.log(EQ_FREQS_HZ[i]));
+                          return clampDb(eqGains[i]
+                                  + t * (eqGains[i + 1] - eqGains[i]));
+                      }
+                  }
+                  return 0;
+              }
+
+              private static double clampDb(double db) {
+                  return Math.max(-9, Math.min(9, db));
+              }
+
+              /** Bass slider 0..100 as an approximate shelf gain in
+               *  dB, for headroom maths and the EQ fallback shelf. */
+              private static double bassShelfDb() {
+                  double level = Math.max(0, Math.min(100, bassLevel));
+                  return Math.pow(level / 100.0, 0.9) * 12.0;
+              }
+
+              /** Partial preamp compensation in dB (always <= 0):
+               *  40% of the strongest EQ boost + 12% of the bass
+               *  shelf, capped at -4.5 dB. Full bass alone costs
+               *  ~1.4 dB in the mids while the low end rises ~10 dB
+               *  net — louder bass, no clipping, no volume drop
+               *  the owner can feel. Mirrors player.ts. */
+              private static double compensationDb() {
+                  double maxBoost = 0;
+                  for (double gain : eqGains) {
+                      maxBoost = Math.max(maxBoost, clampDb(gain));
+                  }
+                  double offset = 0.4 * maxBoost + 0.12 * bassShelfDb();
+                  return offset <= 0 ? 0 : -Math.min(offset, 4.5);
+              }
 
               private static void applyEffectsLocked() {
-                  if (player == null) return;
-                  try {
-                      int sessionId = player.getAudioSessionId();
-                      if (sessionId != effectsSessionId) {
-                          releaseEffectsLocked();
-                          effectsSessionId = sessionId;
+                  int sessionId = stableSessionIdLocked();
+                  if (sessionId <= 0) return;
+                  boolean bassWanted = bassLevel > 0.5;
+                  // Bass first, in its own guard: its failure must
+                  // never take the EQ down with it (or vice versa).
+                  boolean bassLive = false;
+                  if (bassWanted && !bassFailed) {
+                      try {
+                          if (bassBoost == null) {
+                              // Priority above normal so VeloTone, not
+                              // a system sound enhancer, controls its
+                              // own session's effects.
+                              bassBoost = new BassBoost(10, sessionId);
+                              bassStrengthSupported =
+                                      bassBoost.getStrengthSupported();
+                              appliedBassStrength = -1;
+                              appliedBassEnabled = false;
+                          }
+                          if (bassStrengthSupported) {
+                              // Stronger curve than the old linear
+                              // map: clearly audible from mid-slider,
+                              // full 1000 at the top.
+                              int strength = (int) Math.round(1000.0
+                                      * Math.pow(Math.max(0, Math.min(100,
+                                              bassLevel)) / 100.0, 0.8));
+                              if (strength != appliedBassStrength) {
+                                  bassBoost.setStrength((short) strength);
+                                  appliedBassStrength = strength;
+                              }
+                              if (!appliedBassEnabled) {
+                                  bassBoost.setEnabled(true);
+                                  appliedBassEnabled = true;
+                              }
+                              bassLive = true;
+                          }
+                      } catch (Exception ex) {
+                          Log.w(TAG, "bass boost unavailable", ex);
+                          bassFailed = true;
+                          if (bassBoost != null) {
+                              try { bassBoost.release(); }
+                              catch (Exception ignored) {}
+                              bassBoost = null;
+                          }
+                          appliedBassEnabled = false;
+                          appliedBassStrength = -1;
                       }
-                      boolean anyGain = false;
-                      for (double gain : eqGains) {
-                          if (Math.abs(gain) > 0.01) anyGain = true;
-                      }
-                      if (anyGain) {
-                          // Android built-in audiofx Equalizer on
-                          // the native player's session, updated
-                          // in place (no recreate-per-slider-tick).
+                  } else if (!bassWanted && bassBoost != null
+                          && appliedBassEnabled) {
+                      try { bassBoost.setEnabled(false); }
+                      catch (Exception ignored) {}
+                      appliedBassEnabled = false;
+                  }
+                  // EQ, independently guarded. It also carries the
+                  // bass fallback shelf when BassBoost cannot run.
+                  boolean anyGain = false;
+                  for (double gain : eqGains) {
+                      if (Math.abs(gain) > 0.01) anyGain = true;
+                  }
+                  boolean fallbackShelf = bassWanted && !bassLive;
+                  if ((anyGain || fallbackShelf) && !eqFailed) {
+                      try {
                           if (equalizer == null) {
-                              equalizer = new Equalizer(0, sessionId);
+                              equalizer = new Equalizer(10, sessionId);
+                              appliedBandLevels = null;
+                              appliedEqEnabled = false;
                           }
                           short bands = equalizer.getNumberOfBands();
                           short[] range = equalizer.getBandLevelRange();
-                          for (short band = 0; band < bands; band++) {
-                              int centerHz = equalizer.getCenterFreq(band) / 1000;
-                              int nearest = 0;
-                              int best = Integer.MAX_VALUE;
-                              for (int i = 0; i < EQ_FREQS_HZ.length; i++) {
-                                  int diff = Math.abs(EQ_FREQS_HZ[i] - centerHz);
-                                  if (diff < best) {
-                                      best = diff;
-                                      nearest = i;
-                                  }
+                          if (appliedBandLevels == null
+                                  || appliedBandLevels.length != bands) {
+                              appliedBandLevels = new short[bands];
+                              for (int i = 0; i < bands; i++) {
+                                  appliedBandLevels[i] = Short.MIN_VALUE;
                               }
-                              double gainDb = Math.max(-9, Math.min(9, eqGains[nearest]));
+                          }
+                          for (short band = 0; band < bands; band++) {
+                              int centerHz =
+                                      equalizer.getCenterFreq(band) / 1000;
+                              double gainDb = interpolatedGainDb(centerHz);
+                              if (fallbackShelf) {
+                                  // Low shelf through the EQ: full
+                                  // weight at/below 90 Hz, fading to
+                                  // nothing by 400 Hz, capped so the
+                                  // combined low band stays clean.
+                                  double weight = centerHz <= 90 ? 1.0
+                                          : centerHz >= 400 ? 0.0
+                                          : 1.0 - (Math.log(centerHz)
+                                                  - Math.log(90))
+                                                  / (Math.log(400)
+                                                  - Math.log(90));
+                                  gainDb = Math.max(-9, Math.min(12,
+                                          gainDb + weight
+                                                  * bassShelfDb() * 0.75));
+                              }
                               short level = (short) Math.max(range[0],
-                                      Math.min(range[1], Math.round(gainDb * 100)));
-                              equalizer.setBandLevel(band, level);
+                                      Math.min(range[1],
+                                              Math.round(gainDb * 100)));
+                              if (level != appliedBandLevels[band]) {
+                                  equalizer.setBandLevel(band, level);
+                                  appliedBandLevels[band] = level;
+                              }
                           }
-                          equalizer.setEnabled(true);
-                      } else if (equalizer != null) {
-                          equalizer.setEnabled(false);
+                          if (!appliedEqEnabled) {
+                              equalizer.setEnabled(true);
+                              appliedEqEnabled = true;
+                          }
+                      } catch (Exception ex) {
+                          Log.w(TAG, "equalizer unavailable", ex);
+                          eqFailed = true;
+                          if (equalizer != null) {
+                              try { equalizer.release(); }
+                              catch (Exception ignored) {}
+                              equalizer = null;
+                          }
+                          appliedBandLevels = null;
+                          appliedEqEnabled = false;
                       }
-                      if (bassLevel > 0.5) {
-                          // Android built-in BassBoost, in place.
-                          if (bassBoost == null) {
-                              bassBoost = new BassBoost(0, sessionId);
-                          }
-                          if (bassBoost.getStrengthSupported()) {
-                              bassBoost.setStrength((short) Math.round(
-                                      Math.max(0, Math.min(100, bassLevel)) * 10));
-                          }
-                          bassBoost.setEnabled(true);
-                      } else if (bassBoost != null) {
-                          bassBoost.setEnabled(false);
-                      }
-                  } catch (Exception ex) {
-                      // Some devices expose no audio effects: playback itself
-                      // must continue untouched.
-                      Log.w(TAG, "effects unavailable", ex);
-                      releaseEffectsLocked();
+                  } else if (!anyGain && !fallbackShelf
+                          && equalizer != null && appliedEqEnabled) {
+                      try { equalizer.setEnabled(false); }
+                      catch (Exception ignored) {}
+                      appliedEqEnabled = false;
                   }
               }
 
               private static void releaseEffectsLocked() {
-                  effectsSessionId = -1;
                   if (equalizer != null) {
                       try { equalizer.release(); } catch (Exception ignored) {}
                       equalizer = null;
@@ -3002,12 +3190,23 @@ jobs:
                       try { bassBoost.release(); } catch (Exception ignored) {}
                       bassBoost = null;
                   }
+                  appliedBandLevels = null;
+                  appliedEqEnabled = false;
+                  appliedBassStrength = -1;
+                  appliedBassEnabled = false;
+                  eqFailed = false;
+                  bassFailed = false;
               }
 
               private static void applyVolumeLocked() {
                   if (player == null) return;
                   try {
-                      float value = (float) (ducked ? volume * 0.3 : volume);
+                      // User volume x partial preamp compensation
+                      // (headroom for EQ/bass boosts, see
+                      // compensationDb) x duck factor.
+                      double comp = Math.pow(10, compensationDb() / 20.0);
+                      float value = (float) (volume * comp
+                              * (ducked ? 0.3 : 1.0));
                       player.setVolume(value, value);
                   } catch (Exception ignored) {}
               }
@@ -4063,7 +4262,7 @@ jobs:
               sys.exit(1)
           PYEOF
 
-      - name: Remove lyrics AI, stamp version 23
+      - name: Remove lyrics AI, stamp version 24
         # V23 FINAL lyrics round (owner order 2026-12-13): AI
         # alignment is removed ENTIRELY — no model download, no
         # "Use AI" option, no ONNX code path. Lyrics use server /
@@ -4073,7 +4272,7 @@ jobs:
         # AlignmentPlugin.java from projects built by older
         # rounds, strips its MainActivity registration, removes
         # the ONNX Runtime (and old Vosk) dependency so the APK
-        # shrinks, stamps versionCode/versionName 23, and keeps
+        # shrinks, stamps versionCode/versionName 24, and keeps
         # both ARM ABIs. Idempotent; runs on every build.
         run: |
           python3 - <<'PYEOF'
@@ -4102,13 +4301,13 @@ jobs:
                   gradle = re.sub(r"[^\n]*" + dep + r"[^\n]*\n", "", gradle)
                   changed = True
                   print(dep + " removed from app/build.gradle (AI removed in v23)")
-          # V23 version stamp: versionCode/versionName 23 so every
+          # V24 version stamp: versionCode/versionName 24 so every
           # APK states its version and installs over the previous.
-          gradle, _n = re.subn(r"versionCode\s+\d+", "versionCode 23", gradle, count=1)
-          gradle, _n2 = re.subn(r'versionName\s+"[^"]*"', 'versionName "23"', gradle, count=1)
+          gradle, _n = re.subn(r"versionCode\s+\d+", "versionCode 24", gradle, count=1)
+          gradle, _n2 = re.subn(r'versionName\s+"[^"]*"', 'versionName "24"', gradle, count=1)
           if _n or _n2:
               changed = True
-              print("versionCode/versionName set to 23")
+              print("versionCode/versionName set to 24")
           if "abiFilters" not in gradle:
               anchor = "defaultConfig {"
               if anchor not in gradle:
@@ -4575,6 +4774,11 @@ jobs:
           #   while it holds that grant (Settings.System.canWrite);
           #   the Ringtone plugin checks it and opens the system's own
           #   grant screen for VeloTone when it is missing.
+          # - MODIFY_AUDIO_SETTINGS (v24): Android's built-in
+          #   audiofx Equalizer/BassBoost require it to control
+          #   effects on the player's session. It was missing, so
+          #   bass boost silently did nothing on the owner's
+          #   Samsung (normal permission, no user prompt).
           permissions = (
               '    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />\n'
               '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n'
@@ -4584,7 +4788,18 @@ jobs:
               '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n'
               '    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />\n'
               '    <uses-permission android:name="android.permission.WRITE_SETTINGS" />\n'
+              '    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n'
           )
+          # V24: an existing manifest that already has the older
+          # permissions must still gain MODIFY_AUDIO_SETTINGS.
+          if ("android.permission.READ_MEDIA_AUDIO" in xml
+                  and "android.permission.MODIFY_AUDIO_SETTINGS" not in xml
+                  and "<application" in xml):
+              xml = xml.replace(
+                  "<application",
+                  '    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <application',
+                  1)
+              print("MODIFY_AUDIO_SETTINGS injected into AndroidManifest.xml")
           if "android.permission.READ_MEDIA_AUDIO" not in xml:
               if "<application" not in xml:
                   print("ERROR: <application> not found in AndroidManifest.xml")
