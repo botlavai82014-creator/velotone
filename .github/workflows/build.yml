@@ -4515,9 +4515,9 @@ jobs:
                   call.resolve();
               }
 
-              /** Guarded HTTPS GET for the free lyrics/translation
-               *  sources that send no CORS headers (BetterLyrics,
-               *  direct KuGou, Google Translate gtx): a WebView
+              /** Guarded HTTPS GET for the lyrics-translation
+               *  endpoint that sends no CORS headers (Google
+               *  Translate gtx): a WebView
                *  fetch can never read those, a native request
                *  can. HTTPS only, size-capped, identifying
                *  User-Agent, short timeouts, off the UI thread.
