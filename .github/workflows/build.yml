@@ -1170,6 +1170,7 @@ jobs:
           import android.media.MediaMetadata;
           import android.media.MediaMetadataRetriever;
           import android.media.MediaPlayer;
+          import android.media.PlaybackParams;
           import android.media.audiofx.BassBoost;
           import android.media.audiofx.Equalizer;
           import android.media.MediaDescription;
@@ -1269,6 +1270,18 @@ jobs:
               private static double[] eqGains = new double[5];
               private static double bassLevel = 0;
               private static double volume = 0.9;
+              // V25: playback speed (0.5-2, pitch preserved) and
+              // crossfade seconds between songs (0 = off).
+              private static double speed = 1.0;
+              private static double crossfadeSec = 0;
+              private static MediaPlayer nextPlayer = null;
+              private static boolean nextPrepared = false;
+              private static int crossfadeNextIndex = -1;
+              private static boolean crossfading = false;
+              private static long crossfadeStartedAtMs = 0;
+              private static double crossfadeDurationSec = 0;
+              private static final android.os.Handler fadeHandler =
+                      new android.os.Handler(android.os.Looper.getMainLooper());
 
               // Live engine state (after takeover).
               private static boolean active = false;
@@ -1522,6 +1535,9 @@ jobs:
                           }
                           bassLevel = mirror.optDouble("bassLevel", 0);
                           volume = clamp01(mirror.optDouble("volume", 0.9));
+                          speed = clampSpeed(mirror.optDouble("speed", 1.0));
+                          crossfadeSec = Math.max(0, Math.min(12,
+                                  mirror.optDouble("crossfadeSec", 0)));
                           if (mirrorIsPlaying) {
                               notificationDismissed = false;
                           }
@@ -1795,6 +1811,8 @@ jobs:
                       root.put("eqGains", gains);
                       root.put("bassLevel", bassLevel);
                       root.put("volume", volume);
+                      root.put("speed", speed);
+                      root.put("crossfadeSec", crossfadeSec);
                       File file = new File(appContext.getFilesDir(), MIRROR_FILE);
                       File tmp = new File(appContext.getFilesDir(), MIRROR_FILE + ".tmp");
                       FileOutputStream out = new FileOutputStream(tmp);
@@ -1855,7 +1873,10 @@ jobs:
                       }
                       bassLevel = mirror.optDouble("bassLevel", 0);
                       volume = clamp01(mirror.optDouble("volume", 0.9));
-                  } catch (Exception ignored) {}
+                      speed = clampSpeed(mirror.optDouble("speed", 1.0));
+                      crossfadeSec = Math.max(0, Math.min(12,
+                              mirror.optDouble("crossfadeSec", 0)));
+                      } catch (Exception ignored) {}
               }
 
               private static void deletePersistedMirrorLocked() {
@@ -1963,6 +1984,14 @@ jobs:
                               boolean playingNow = active
                                       ? (isPlayerPlayingLocked() || wantPlay)
                                       : mirrorIsPlaying;
+                              // V25 home-screen widget follows the same state.
+                              try {
+                                  Track widgetTrack = currentTrackLocked();
+                                  VeloToneWidget.updateAll(appContext,
+                                          widgetTrack != null ? widgetTrack.title : "VeloTone",
+                                          widgetTrack != null ? widgetTrack.artist : "",
+                                          playingNow);
+                              } catch (Exception ignored) {}
                               if (!playingNow && !notificationDismissed) {
                                   // Paused: detach from foreground
                                   // so the panel is dismissible
@@ -2237,6 +2266,7 @@ jobs:
                               mirrorUpdatedAtMs = System.currentTimeMillis();
                           }
                           persistHandler.removeCallbacks(persistTick);
+                          cancelCrossfadeLocked();
                           releasePlayerLocked();
                           releaseEffectsLocked();
                           releaseSessionLocked();
@@ -2566,6 +2596,13 @@ jobs:
                               }
                               if (options.has("bassLevel")) bassLevel = options.optDouble("bassLevel", bassLevel);
                               if (options.has("volume")) volume = clamp01(options.optDouble("volume", volume));
+                              if (options.has("speed")) speed = clampSpeed(options.optDouble("speed", speed));
+                              if (options.has("crossfadeSec")) crossfadeSec = Math.max(0, Math.min(12, options.optDouble("crossfadeSec", crossfadeSec)));
+                              // V25: persist even while inactive — a slider
+                              // change made before engage was lost when the
+                              // panel took over from the persisted mirror
+                              // (one of the dead-bass paths).
+                              persistMirrorLocked(true);
                               return;
                           }
                           if ("stop".equals(action)) return;
@@ -2610,8 +2647,12 @@ jobs:
                               }
                               if (options.has("bassLevel")) bassLevel = options.optDouble("bassLevel", bassLevel);
                               if (options.has("volume")) volume = clamp01(options.optDouble("volume", volume));
+                              if (options.has("speed")) speed = clampSpeed(options.optDouble("speed", speed));
+                              if (options.has("crossfadeSec")) crossfadeSec = Math.max(0, Math.min(12, options.optDouble("crossfadeSec", crossfadeSec)));
                               applyEffectsLocked();
                               applyVolumeLocked();
+                              applySpeedLocked();
+                              scheduleCrossfadeCheckLocked();
                           }
                       } catch (Exception ex) {
                           Log.w(TAG, "command failed", ex);
@@ -2644,6 +2685,27 @@ jobs:
                           out.put("shuffle", shuffle);
                           out.put("repeat", repeat);
                           out.put("dismissed", notificationDismissed);
+                          // V25 audio diagnostics: the REAL effect state,
+                          // read back from the framework, so a bass
+                          // report can be checked on the phone itself.
+                          out.put("bassLevel", bassLevel);
+                          out.put("bassStrength", appliedBassStrength);
+                          out.put("bassStrengthSupported", bassStrengthSupported);
+                          boolean bassOn = false;
+                          try { bassOn = bassBoost != null && bassBoost.getEnabled(); }
+                          catch (Exception ignored) {}
+                          out.put("bassEnabled", bassOn);
+                          boolean eqOn = false;
+                          try { eqOn = equalizer != null && equalizer.getEnabled(); }
+                          catch (Exception ignored) {}
+                          out.put("eqEnabled", eqOn);
+                          out.put("audioSessionId", audioSessionId);
+                          int playerSession = -1;
+                          try {
+                              if (player != null) playerSession = player.getAudioSessionId();
+                          } catch (Exception ignored) {}
+                          out.put("playerSessionId", playerSession);
+                          out.put("speed", speed);
                           out.put("taskRemoved", taskRemoved);
                       } catch (Exception ex) {
                           Log.w(TAG, "getState failed", ex);
@@ -2667,6 +2729,11 @@ jobs:
                   return "all".equals(value) || "one".equals(value) ? value : "off";
               }
 
+              private static double clampSpeed(double value) {
+                  if (!(value > 0)) return 1.0;
+                  return Math.max(0.5, Math.min(2.0, value));
+              }
+              
               private static double clamp01(double value) {
                   return Math.max(0, Math.min(1, value));
               }
@@ -2675,7 +2742,7 @@ jobs:
                   double position = mirrorPositionSec;
                   if (mirrorIsPlaying && mirrorUpdatedAtMs > 0) {
                       long elapsed = System.currentTimeMillis() - mirrorUpdatedAtMs;
-                      if (elapsed > 0) position += elapsed / 1000.0;
+                      if (elapsed > 0) position += elapsed / 1000.0 * speed;
                   }
                   Track track = currentTrackLocked();
                   if (track != null && track.durationSec > 0) {
@@ -2703,6 +2770,7 @@ jobs:
               }
 
               private static void loadTrackLocked(int newIndex, double positionSec, boolean play) {
+                  cancelCrossfadeLocked();
                   Track track = newIndex >= 0 && newIndex < queue.size() ? queue.get(newIndex) : null;
                   if (track == null || appContext == null) return;
                   if (play || !track.id.equals(playingTrackId)) {
@@ -2771,9 +2839,18 @@ jobs:
                                       pendingSeekSec = -1;
                                       applyEffectsLocked();
                                       applyVolumeLocked();
+                                      applySpeedLocked();
                                       if (wantPlay) {
                                           requestFocusLocked();
                                           mp.start();
+                                          // V25 bass repair: re-assert effects
+                                          // AFTER start. Some Samsung builds
+                                          // silently disable session effects
+                                          // when the audio track is created;
+                                          // the v24 idempotent cache then
+                                          // believed them on forever.
+                                          applyEffectsLocked(true);
+                                          scheduleCrossfadeCheckLocked();
                                           persistHandler.removeCallbacks(persistTick);
                                           persistHandler.postDelayed(persistTick, 5000);
                                       }
@@ -2804,6 +2881,12 @@ jobs:
                           public void onCompletion(MediaPlayer mp) {
                               synchronized (LOCK) {
                                   try {
+                                      if (crossfading && mp == player) {
+                                          // Crossfade swap finishes the
+                                          // advance; do not advance twice.
+                                          finishCrossfadeLocked();
+                                          return;
+                                      }
                                       if ("one".equals(repeat)) {
                                           mp.seekTo(0);
                                           mp.start();
@@ -2860,6 +2943,9 @@ jobs:
                       try {
                           requestFocusLocked();
                           player.start();
+                          applySpeedLocked();
+                          applyEffectsLocked(true);
+                          scheduleCrossfadeCheckLocked();
                       } catch (Exception ex) {
                           Log.w(TAG, "play failed", ex);
                       }
@@ -2879,6 +2965,7 @@ jobs:
               }
 
               private static void pauseLocked(boolean fromNoisy) {
+                  cancelCrossfadeLocked();
                   if (!fromNoisy) pausedByNoisy = false;
                   wantPlay = false;
                   mirrorIsPlaying = false;
@@ -2901,6 +2988,7 @@ jobs:
               }
 
               private static void seekLocked(double positionSec) {
+                  cancelCrossfadeLocked();
                   double target = Math.max(0, positionSec);
                   Track track = currentTrackLocked();
                   if (track != null && track.durationSec > 0) {
@@ -2921,6 +3009,7 @@ jobs:
 
               private static void advanceLocked(int direction, boolean auto) {
                   if (queue.isEmpty()) return;
+                  if (!auto) cancelCrossfadeLocked();
                   if (direction == -1 && !auto
                           && currentPositionLocked() > 3) {
                       seekLocked(0);
@@ -3056,39 +3145,86 @@ jobs:
               }
 
               private static void applyEffectsLocked() {
+                  applyEffectsLocked(false);
+              }
+
+              // V25 bass repair (owner report: bass STILL not
+              // working properly on Samsung after v24). Root
+              // causes found in the v24 code, all fixed here:
+              //  1. The idempotent cache (appliedBassEnabled /
+              //     appliedEqEnabled / appliedBassStrength) was
+              //     trusted forever. If the framework/Samsung
+              //     silently disabled the effect when the audio
+              //     track was created/recreated on the session,
+              //     or control was taken by a system enhancer,
+              //     the cache said "on" and it was NEVER
+              //     re-enabled. Now the real getEnabled() is
+              //     read back on every apply and re-asserted,
+              //     control-status changes re-apply, and every
+              //     track start force-reapplies after mp.start().
+              //  2. The EQ low shelf only ran as a FALLBACK when
+              //     BassBoost failed. On Samsung, getStrength-
+              //     Supported() can return true while BassBoost
+              //     is inaudible through the speaker DSP route —
+              //     so bassLive blocked the shelf and bass was
+              //     dead. The shelf now ALWAYS stacks with
+              //     BassBoost when bass is wanted (capped), so
+              //     the slider is audible on every route.
+              //  3. Strength was set before enabling; some
+              //     devices ignore that order. Enable first,
+              //     then strength, then verify.
+              // Diagnostics: every apply logs the real state
+              // (logcat tag VeloTonePlayback) and getStateJson
+              // exposes it to Settings.
+              private static void applyEffectsLocked(boolean force) {
                   int sessionId = stableSessionIdLocked();
                   if (sessionId <= 0) return;
                   boolean bassWanted = bassLevel > 0.5;
-                  // Bass first, in its own guard: its failure must
-                  // never take the EQ down with it (or vice versa).
                   boolean bassLive = false;
                   if (bassWanted && !bassFailed) {
                       try {
                           if (bassBoost == null) {
-                              // Priority above normal so VeloTone, not
-                              // a system sound enhancer, controls its
-                              // own session's effects.
                               bassBoost = new BassBoost(10, sessionId);
                               bassStrengthSupported =
                                       bassBoost.getStrengthSupported();
                               appliedBassStrength = -1;
                               appliedBassEnabled = false;
+                              try {
+                                  bassBoost.setControlStatusListener(
+                                          new android.media.audiofx.AudioEffect
+                                                  .OnControlStatusChangeListener() {
+                                              @Override
+                                              public void onControlStatusChange(
+                                                      android.media.audiofx.AudioEffect effect,
+                                                      boolean controlGranted) {
+                                                  synchronized (LOCK) {
+                                                      Log.i(TAG, "bass control granted="
+                                                              + controlGranted);
+                                                      if (controlGranted) {
+                                                          applyEffectsLocked(true);
+                                                      }
+                                                  }
+                                              }
+                                          });
+                              } catch (Exception ignored) {}
                           }
                           if (bassStrengthSupported) {
-                              // Stronger curve than the old linear
-                              // map: clearly audible from mid-slider,
-                              // full 1000 at the top.
                               int strength = (int) Math.round(1000.0
                                       * Math.pow(Math.max(0, Math.min(100,
                                               bassLevel)) / 100.0, 0.8));
-                              if (strength != appliedBassStrength) {
+                              boolean actuallyEnabled = false;
+                              try {
+                                  actuallyEnabled = bassBoost.getEnabled();
+                              } catch (Exception ignored) {}
+                              if (force || !actuallyEnabled) {
+                                  bassBoost.setEnabled(true);
+                              }
+                              if (force || strength != appliedBassStrength
+                                      || !actuallyEnabled) {
                                   bassBoost.setStrength((short) strength);
                                   appliedBassStrength = strength;
                               }
-                              if (!appliedBassEnabled) {
-                                  bassBoost.setEnabled(true);
-                                  appliedBassEnabled = true;
-                              }
+                              appliedBassEnabled = true;
                               bassLive = true;
                           }
                       } catch (Exception ex) {
@@ -3102,25 +3238,46 @@ jobs:
                           appliedBassEnabled = false;
                           appliedBassStrength = -1;
                       }
-                  } else if (!bassWanted && bassBoost != null
-                          && appliedBassEnabled) {
-                      try { bassBoost.setEnabled(false); }
-                      catch (Exception ignored) {}
+                  } else if (!bassWanted && bassBoost != null) {
+                      try {
+                          if (bassBoost.getEnabled()) {
+                              bassBoost.setEnabled(false);
+                          }
+                      } catch (Exception ignored) {}
                       appliedBassEnabled = false;
                   }
-                  // EQ, independently guarded. It also carries the
-                  // bass fallback shelf when BassBoost cannot run.
+                  // EQ, independently guarded. V25: the low shelf
+                  // stacks with BassBoost whenever bass is
+                  // wanted (see root cause 2 above), weighted
+                  // 0.6x when BassBoost is live, 0.85x when it
+                  // is not, combined low band capped at +12 dB
+                  // so it stays clean with the compensation.
                   boolean anyGain = false;
                   for (double gain : eqGains) {
                       if (Math.abs(gain) > 0.01) anyGain = true;
                   }
-                  boolean fallbackShelf = bassWanted && !bassLive;
-                  if ((anyGain || fallbackShelf) && !eqFailed) {
+                  if ((anyGain || bassWanted) && !eqFailed) {
                       try {
                           if (equalizer == null) {
                               equalizer = new Equalizer(10, sessionId);
                               appliedBandLevels = null;
                               appliedEqEnabled = false;
+                              try {
+                                  equalizer.setControlStatusListener(
+                                          new android.media.audiofx.AudioEffect
+                                                  .OnControlStatusChangeListener() {
+                                              @Override
+                                              public void onControlStatusChange(
+                                                      android.media.audiofx.AudioEffect effect,
+                                                      boolean controlGranted) {
+                                                  synchronized (LOCK) {
+                                                      if (controlGranted) {
+                                                          applyEffectsLocked(true);
+                                                      }
+                                                  }
+                                              }
+                                          });
+                              } catch (Exception ignored) {}
                           }
                           short bands = equalizer.getNumberOfBands();
                           short[] range = equalizer.getBandLevelRange();
@@ -3131,15 +3288,12 @@ jobs:
                                   appliedBandLevels[i] = Short.MIN_VALUE;
                               }
                           }
+                          double shelfWeight = bassLive ? 0.6 : 0.85;
                           for (short band = 0; band < bands; band++) {
                               int centerHz =
                                       equalizer.getCenterFreq(band) / 1000;
                               double gainDb = interpolatedGainDb(centerHz);
-                              if (fallbackShelf) {
-                                  // Low shelf through the EQ: full
-                                  // weight at/below 90 Hz, fading to
-                                  // nothing by 400 Hz, capped so the
-                                  // combined low band stays clean.
+                              if (bassWanted) {
                                   double weight = centerHz <= 90 ? 1.0
                                           : centerHz >= 400 ? 0.0
                                           : 1.0 - (Math.log(centerHz)
@@ -3148,20 +3302,25 @@ jobs:
                                                   - Math.log(90));
                                   gainDb = Math.max(-9, Math.min(12,
                                           gainDb + weight
-                                                  * bassShelfDb() * 0.75));
+                                                  * bassShelfDb()
+                                                  * shelfWeight));
                               }
                               short level = (short) Math.max(range[0],
                                       Math.min(range[1],
                                               Math.round(gainDb * 100)));
-                              if (level != appliedBandLevels[band]) {
+                              if (force || level != appliedBandLevels[band]) {
                                   equalizer.setBandLevel(band, level);
                                   appliedBandLevels[band] = level;
                               }
                           }
-                          if (!appliedEqEnabled) {
+                          boolean eqActuallyEnabled = false;
+                          try {
+                              eqActuallyEnabled = equalizer.getEnabled();
+                          } catch (Exception ignored) {}
+                          if (force || !eqActuallyEnabled) {
                               equalizer.setEnabled(true);
-                              appliedEqEnabled = true;
                           }
+                          appliedEqEnabled = true;
                       } catch (Exception ex) {
                           Log.w(TAG, "equalizer unavailable", ex);
                           eqFailed = true;
@@ -3173,11 +3332,337 @@ jobs:
                           appliedBandLevels = null;
                           appliedEqEnabled = false;
                       }
-                  } else if (!anyGain && !fallbackShelf
-                          && equalizer != null && appliedEqEnabled) {
-                      try { equalizer.setEnabled(false); }
-                      catch (Exception ignored) {}
+                  } else if (!anyGain && !bassWanted
+                          && equalizer != null) {
+                      try {
+                          if (equalizer.getEnabled()) {
+                              equalizer.setEnabled(false);
+                          }
+                      } catch (Exception ignored) {}
                       appliedEqEnabled = false;
+                  }
+                  if (force || bassWanted) {
+                      boolean bassOn = false;
+                      boolean eqOn = false;
+                      try {
+                          bassOn = bassBoost != null && bassBoost.getEnabled();
+                      } catch (Exception ignored) {}
+                      try {
+                          eqOn = equalizer != null && equalizer.getEnabled();
+                      } catch (Exception ignored) {}
+                      int playerSession = -1;
+                      try {
+                          if (player != null) {
+                              playerSession = player.getAudioSessionId();
+                          }
+                      } catch (Exception ignored) {}
+                      Log.i(TAG, "effects bassLevel=" + bassLevel
+                              + " strength=" + appliedBassStrength
+                              + " strengthSupported=" + bassStrengthSupported
+                              + " bassEnabled=" + bassOn
+                              + " eqEnabled=" + eqOn
+                              + " session=" + sessionId
+                              + " playerSession=" + playerSession);
+                  }
+              }
+
+              /** Playback speed 0.5-2x, pitch preserved (v25),
+               *  via Android's own PlaybackParams. */
+              private static void applySpeedLocked() {
+                  if (player == null || !prepared) return;
+                  if (Build.VERSION.SDK_INT < 23) return;
+                  try {
+                      player.setPlaybackParams(new PlaybackParams()
+                              .setSpeed((float) speed)
+                              .setPitch(1.0f));
+                  } catch (Exception ex) {
+                      Log.w(TAG, "setSpeed failed", ex);
+                  }
+              }
+
+              // ---- crossfade (v25) -------------------------------------
+              // True two-player blend on the same stable session:
+              // near the end of a song the next is prepared on a
+              // second MediaPlayer, volumes ramp across, then the
+              // players swap. Any pause/seek/skip/stop cancels
+              // cleanly back to normal single-player playback.
+              // Repeat-one and end-of-queue (repeat off) never
+              // crossfade. Every step is guarded; a failure just
+              // falls back to the normal advance.
+
+              private static final Runnable crossfadeTick = new Runnable() {
+                  @Override public void run() {
+                      synchronized (LOCK) {
+                          try {
+                              crossfadeStepLocked();
+                          } catch (Exception ex) {
+                              Log.w(TAG, "crossfade failed", ex);
+                              cancelCrossfadeLocked();
+                          }
+                      }
+                  }
+              };
+
+              private static void scheduleCrossfadeCheckLocked() {
+                  scheduleCrossfadeCheckLocked(250);
+              }
+              
+              private static void scheduleCrossfadeCheckLocked(long delayMs) {
+                  fadeHandler.removeCallbacks(crossfadeTick);
+                  if (crossfadeSec > 0 && active && wantPlay) {
+                      fadeHandler.postDelayed(crossfadeTick, delayMs);
+                  }
+              }
+
+              private static int crossfadeNextIndexLocked() {
+                  if (queue.size() < 2 || "one".equals(repeat)) return -1;
+                  if (shuffle) {
+                      int next;
+                      do {
+                          next = RANDOM.nextInt(queue.size());
+                      } while (next == index);
+                      return next;
+                  }
+                  int next = index + 1;
+                  if (next >= queue.size()) {
+                      if ("off".equals(repeat)) return -1;
+                      next = 0;
+                  }
+                  return next;
+              }
+
+              private static void crossfadeStepLocked() {
+                  if (!active || !wantPlay || crossfadeSec <= 0
+                          || player == null || !prepared) {
+                      return;
+                  }
+                  Track current = currentTrackLocked();
+                  if (current == null || current.durationSec <= 0) {
+                      scheduleCrossfadeCheckLocked();
+                      return;
+                  }
+                  double remaining = current.durationSec
+                          - currentPositionLocked();
+                  if (!crossfading) {
+                      if (remaining > crossfadeSec + 0.3) {
+                          // Poll gently while far from the end.
+                          long delay = remaining > crossfadeSec + 5
+                                  ? 1000 : 250;
+                          scheduleCrossfadeCheckLocked(delay);
+                          return;
+                      }
+                      int next = crossfadeNextIndexLocked();
+                      if (next < 0) return;
+                      Track nextTrack = queue.get(next);
+                      crossfadeNextIndex = next;
+                      crossfadeDurationSec = Math.max(0.5,
+                              Math.min(crossfadeSec, remaining));
+                      nextPrepared = false;
+                      try {
+                          nextPlayer = new MediaPlayer();
+                          try {
+                              nextPlayer.setWakeMode(appContext,
+                                      android.os.PowerManager.PARTIAL_WAKE_LOCK);
+                          } catch (Exception ignored) {}
+                          nextPlayer.setAudioAttributes(
+                                  new AudioAttributes.Builder()
+                                          .setUsage(AudioAttributes.USAGE_MEDIA)
+                                          .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                          .build());
+                          int sessionId = stableSessionIdLocked();
+                          if (sessionId > 0) {
+                              try {
+                                  nextPlayer.setAudioSessionId(sessionId);
+                              } catch (Exception ignored) {}
+                          }
+                          if (nextTrack.ref.startsWith("content://")) {
+                              nextPlayer.setDataSource(appContext,
+                                      Uri.parse(nextTrack.ref));
+                          } else if (nextTrack.ref.startsWith("file://")) {
+                              String path = Uri.parse(nextTrack.ref).getPath();
+                              nextPlayer.setDataSource(
+                                      path != null ? path : nextTrack.ref);
+                          } else {
+                              nextPlayer.setDataSource(nextTrack.ref);
+                          }
+                          nextPlayer.setVolume(0f, 0f);
+                          nextPlayer.setOnPreparedListener(
+                                  new MediaPlayer.OnPreparedListener() {
+                              @Override
+                              public void onPrepared(MediaPlayer mp) {
+                                  synchronized (LOCK) {
+                                      if (mp != nextPlayer) return;
+                                      nextPrepared = true;
+                                      Track nt = crossfadeNextIndex >= 0
+                                              && crossfadeNextIndex < queue.size()
+                                              ? queue.get(crossfadeNextIndex)
+                                              : null;
+                                      if (nt != null) {
+                                          try {
+                                              int ms = mp.getDuration();
+                                              if (ms > 0) {
+                                                  nt.durationSec = ms / 1000.0;
+                                              }
+                                          } catch (Exception ignored) {}
+                                      }
+                                      try {
+                                          if (Build.VERSION.SDK_INT >= 23) {
+                                              mp.setPlaybackParams(
+                                                      new PlaybackParams()
+                                                              .setSpeed((float) speed)
+                                                              .setPitch(1.0f));
+                                          }
+                                          mp.start();
+                                          crossfading = true;
+                                          crossfadeStartedAtMs =
+                                                  System.currentTimeMillis();
+                                      } catch (Exception ex) {
+                                          Log.w(TAG, "crossfade start failed", ex);
+                                          cancelCrossfadeLocked();
+                                      }
+                                  }
+                              }
+                          });
+                          nextPlayer.setOnErrorListener(
+                                  new MediaPlayer.OnErrorListener() {
+                              @Override
+                              public boolean onError(MediaPlayer mp, int what, int extra) {
+                                  synchronized (LOCK) {
+                                      if (mp == nextPlayer) {
+                                          cancelCrossfadeLocked();
+                                      }
+                                  }
+                                  return true;
+                              }
+                          });
+                          nextPlayer.prepareAsync();
+                      } catch (Exception ex) {
+                          Log.w(TAG, "crossfade prepare failed", ex);
+                          cancelCrossfadeLocked();
+                          return;
+                      }
+                      scheduleCrossfadeCheckLocked();
+                      return;
+                  }
+                  // Ramp: current down, next up, equal-power-ish.
+                  double elapsed = (System.currentTimeMillis()
+                          - crossfadeStartedAtMs) / 1000.0;
+                  double frac = crossfadeDurationSec > 0
+                          ? Math.min(1.0, elapsed / crossfadeDurationSec)
+                          : 1.0;
+                  double comp = Math.pow(10, compensationDb() / 20.0);
+                  double base = volume * comp * (ducked ? 0.3 : 1.0);
+                  try {
+                      float outGain = (float) (base * Math.cos(frac * Math.PI / 2));
+                      float inGain = (float) (base * Math.sin(frac * Math.PI / 2));
+                      if (player != null) player.setVolume(outGain, outGain);
+                      if (nextPlayer != null) nextPlayer.setVolume(inGain, inGain);
+                  } catch (Exception ignored) {}
+                  if (frac >= 1.0) {
+                      finishCrossfadeLocked();
+                      return;
+                  }
+                  scheduleCrossfadeCheckLocked();
+              }
+
+              private static void finishCrossfadeLocked() {
+                  if (nextPlayer == null || !nextPrepared
+                          || crossfadeNextIndex < 0
+                          || crossfadeNextIndex >= queue.size()) {
+                      cancelCrossfadeLocked();
+                      return;
+                  }
+                  MediaPlayer old = player;
+                  player = nextPlayer;
+                  nextPlayer = null;
+                  nextPrepared = false;
+                  crossfading = false;
+                  index = crossfadeNextIndex;
+                  crossfadeNextIndex = -1;
+                  Track track = currentTrackLocked();
+                  if (track != null) {
+                      playingTrackId = track.id;
+                      loadCoverLocked(track);
+                  }
+                  prepared = true;
+                  wantPlay = true;
+                  mirrorIsPlaying = true;
+                  mirrorPositionSec = currentPositionLocked();
+                  mirrorUpdatedAtMs = System.currentTimeMillis();
+                  // The incoming player needs the same completion/
+                  // error behaviour as a normally loaded track.
+                  player.setOnCompletionListener(
+                          new MediaPlayer.OnCompletionListener() {
+                      @Override
+                      public void onCompletion(MediaPlayer mp) {
+                          synchronized (LOCK) {
+                              try {
+                                  if (crossfading && mp == player) {
+                                      finishCrossfadeLocked();
+                                      return;
+                                  }
+                                  if ("one".equals(repeat)) {
+                                      mp.seekTo(0);
+                                      mp.start();
+                                      updateSessionLocked();
+                                      postNotificationLocked(null);
+                                  } else {
+                                      advanceLocked(1, true);
+                                  }
+                              } catch (Exception ex) {
+                                  Log.w(TAG, "onCompletion failed", ex);
+                              }
+                          }
+                      }
+                  });
+                  player.setOnErrorListener(
+                          new MediaPlayer.OnErrorListener() {
+                      @Override
+                      public boolean onError(MediaPlayer mp, int what, int extra) {
+                          synchronized (LOCK) {
+                              Log.w(TAG, "player error what=" + what
+                                      + " extra=" + extra);
+                              consecutiveErrors++;
+                              if (consecutiveErrors
+                                      < Math.max(1, queue.size())) {
+                                  advanceLocked(1, true);
+                              } else {
+                                  wantPlay = false;
+                                  mirrorIsPlaying = false;
+                                  updateSessionLocked();
+                                  postNotificationLocked(null);
+                              }
+                          }
+                          return true;
+                      }
+                  });
+                  if (old != null) {
+                      try { old.reset(); } catch (Exception ignored) {}
+                      try { old.release(); } catch (Exception ignored) {}
+                  }
+                  applyVolumeLocked();
+                  applySpeedLocked();
+                  applyEffectsLocked(true);
+                  updateSessionLocked();
+                  postNotificationLocked(null);
+                  persistMirrorLocked(true);
+                  scheduleCrossfadeCheckLocked();
+              }
+
+              private static void cancelCrossfadeLocked() {
+                  fadeHandler.removeCallbacks(crossfadeTick);
+                  boolean wasCrossfading = crossfading;
+                  crossfading = false;
+                  crossfadeNextIndex = -1;
+                  nextPrepared = false;
+                  if (nextPlayer != null) {
+                      try { nextPlayer.reset(); } catch (Exception ignored) {}
+                      try { nextPlayer.release(); } catch (Exception ignored) {}
+                      nextPlayer = null;
+                  }
+                  if (wasCrossfading) {
+                      // Restore the current song's full volume.
+                      applyVolumeLocked();
                   }
               }
 
@@ -3571,7 +4056,7 @@ jobs:
                               .setActions(actions)
                               .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
                                       (long) (positionSec * 1000),
-                                      playing ? 1.0f : 0f,
+                                      playing ? (float) speed : 0f,
                                       android.os.SystemClock.elapsedRealtime())
                               .build();
                       session.setPlaybackState(state);
@@ -4030,6 +4515,66 @@ jobs:
                   call.resolve();
               }
 
+              /** Guarded HTTPS GET for the free lyrics/translation
+               *  sources that send no CORS headers (BetterLyrics,
+               *  direct KuGou, Google Translate gtx): a WebView
+               *  fetch can never read those, a native request
+               *  can. HTTPS only, size-capped, identifying
+               *  User-Agent, short timeouts, off the UI thread.
+               *  Resolves {status, body}; never rejects. */
+              @PluginMethod
+              public void httpGet(final PluginCall call) {
+                  final String url = call.getString("url", "");
+                  Integer timeoutBoxed = call.getInt("timeoutMs", 7000);
+                  final int timeoutMs = Math.max(1000, Math.min(15000,
+                          timeoutBoxed != null ? timeoutBoxed : 7000));
+                  new Thread(new Runnable() {
+                      @Override public void run() {
+                          JSObject out = new JSObject();
+                          out.put("status", 0);
+                          out.put("body", "");
+                          try {
+                              if (url == null || !url.startsWith("https://")) {
+                                  call.resolve(out);
+                                  return;
+                              }
+                              java.net.HttpURLConnection conn =
+                                      (java.net.HttpURLConnection)
+                                              new java.net.URL(url).openConnection();
+                              conn.setConnectTimeout(timeoutMs);
+                              conn.setReadTimeout(timeoutMs);
+                              conn.setInstanceFollowRedirects(true);
+                              conn.setRequestProperty("User-Agent",
+                                      "VeloTone/25 (Android; lyrics)");
+                              conn.setRequestProperty("Accept",
+                                      "application/json, text/plain, */*");
+                              int status = conn.getResponseCode();
+                              java.io.InputStream in = status >= 400
+                                      ? conn.getErrorStream()
+                                      : conn.getInputStream();
+                              StringBuilder body = new StringBuilder();
+                              if (in != null) {
+                                  java.io.BufferedReader reader =
+                                          new java.io.BufferedReader(
+                                                  new java.io.InputStreamReader(
+                                                          in, "UTF-8"));
+                                  char[] buffer = new char[8192];
+                                  int read;
+                                  while ((read = reader.read(buffer)) > 0) {
+                                      body.append(buffer, 0, read);
+                                      if (body.length() > 1500000) break;
+                                  }
+                                  reader.close();
+                              }
+                              conn.disconnect();
+                              out.put("status", status);
+                              out.put("body", body.toString());
+                          } catch (Exception ignored) {}
+                          call.resolve(out);
+                      }
+                  }).start();
+              }
+
               /** Notification-state sync: the engine owns the panel;
                *  this only updates the state it displays. */
               @PluginMethod
@@ -4262,7 +4807,7 @@ jobs:
               sys.exit(1)
           PYEOF
 
-      - name: Remove lyrics AI, stamp version 24
+      - name: Remove lyrics AI, stamp version 25
         # V23 FINAL lyrics round (owner order 2026-12-13): AI
         # alignment is removed ENTIRELY — no model download, no
         # "Use AI" option, no ONNX code path. Lyrics use server /
@@ -4272,7 +4817,7 @@ jobs:
         # AlignmentPlugin.java from projects built by older
         # rounds, strips its MainActivity registration, removes
         # the ONNX Runtime (and old Vosk) dependency so the APK
-        # shrinks, stamps versionCode/versionName 24, and keeps
+        # shrinks, stamps versionCode/versionName 25, and keeps
         # both ARM ABIs. Idempotent; runs on every build.
         run: |
           python3 - <<'PYEOF'
@@ -4301,13 +4846,13 @@ jobs:
                   gradle = re.sub(r"[^\n]*" + dep + r"[^\n]*\n", "", gradle)
                   changed = True
                   print(dep + " removed from app/build.gradle (AI removed in v23)")
-          # V24 version stamp: versionCode/versionName 24 so every
+          # V25 version stamp: versionCode/versionName 25 so every
           # APK states its version and installs over the previous.
-          gradle, _n = re.subn(r"versionCode\s+\d+", "versionCode 24", gradle, count=1)
-          gradle, _n2 = re.subn(r'versionName\s+"[^"]*"', 'versionName "24"', gradle, count=1)
+          gradle, _n = re.subn(r"versionCode\s+\d+", "versionCode 25", gradle, count=1)
+          gradle, _n2 = re.subn(r'versionName\s+"[^"]*"', 'versionName "25"', gradle, count=1)
           if _n or _n2:
               changed = True
-              print("versionCode/versionName set to 24")
+              print("versionCode/versionName set to 25")
           if "abiFilters" not in gradle:
               anchor = "defaultConfig {"
               if anchor not in gradle:
@@ -4739,6 +5284,220 @@ jobs:
               sys.exit(1)
           PYEOF
 
+      - name: Install the home-screen widget (v25)
+        # V25: home-screen widget with play/pause/next. The
+        # provider (VeloToneWidget) shows the current song and
+        # routes its buttons to the SAME PlaybackReceiver actions
+        # the notification uses, so widget taps work with no JS
+        # alive, exactly like panel taps. PlaybackEngine pushes
+        # title/artist/playing state on every notification
+        # update; the last state is kept in SharedPreferences so
+        # a freshly placed widget is never blank. Tapping the
+        # widget body opens the app. Idempotent.
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          pkg_dir = "android/app/src/main/java/com/velotone/offlineapp"
+          os.makedirs(pkg_dir, exist_ok=True)
+          java_source = r'''package com.velotone.offlineapp;
+
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Build;
+          import android.widget.RemoteViews;
+
+          /**
+           * VeloTone home-screen widget (v25): current song plus
+           * previous / play-pause / next. Buttons send the same
+           * explicit PlaybackReceiver actions as the media
+           * notification, so they work while the app is closed
+           * or swiped from Recents. State is pushed by
+           * PlaybackEngine on every notification update and kept
+           * in SharedPreferences for fresh placements.
+           */
+          public class VeloToneWidget extends AppWidgetProvider {
+              private static final String PREFS = "velotone-widget";
+
+              public static void updateAll(Context context, String title,
+                      String artist, boolean playing) {
+                  if (context == null) return;
+                  try {
+                      SharedPreferences prefs = context.getSharedPreferences(
+                              PREFS, Context.MODE_PRIVATE);
+                      prefs.edit()
+                              .putString("title", title != null ? title : "VeloTone")
+                              .putString("artist", artist != null ? artist : "")
+                              .putBoolean("playing", playing)
+                              .apply();
+                      AppWidgetManager manager = AppWidgetManager.getInstance(context);
+                      int[] ids = manager.getAppWidgetIds(new ComponentName(
+                              context, VeloToneWidget.class));
+                      for (int id : ids) {
+                          manager.updateAppWidget(id,
+                                  buildViews(context, title, artist, playing));
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              @Override
+              public void onUpdate(Context context, AppWidgetManager manager,
+                      int[] appWidgetIds) {
+                  try {
+                      SharedPreferences prefs = context.getSharedPreferences(
+                              PREFS, Context.MODE_PRIVATE);
+                      String title = prefs.getString("title", "VeloTone");
+                      String artist = prefs.getString("artist", "");
+                      boolean playing = prefs.getBoolean("playing", false);
+                      for (int id : appWidgetIds) {
+                          manager.updateAppWidget(id,
+                                  buildViews(context, title, artist, playing));
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private static RemoteViews buildViews(Context context, String title,
+                      String artist, boolean playing) {
+                  RemoteViews views = new RemoteViews(context.getPackageName(),
+                          R.layout.velotone_widget);
+                  views.setTextViewText(R.id.widget_title,
+                          title != null && title.length() > 0 ? title : "VeloTone");
+                  views.setTextViewText(R.id.widget_artist,
+                          artist != null ? artist : "");
+                  views.setImageViewResource(R.id.widget_play_pause,
+                          playing ? android.R.drawable.ic_media_pause
+                                  : android.R.drawable.ic_media_play);
+                  views.setOnClickPendingIntent(R.id.widget_previous,
+                          actionIntent(context, PlaybackEngine.ACTION_PREVIOUS, 1));
+                  views.setOnClickPendingIntent(R.id.widget_play_pause,
+                          actionIntent(context,
+                                  playing ? PlaybackEngine.ACTION_PAUSE
+                                          : PlaybackEngine.ACTION_PLAY, 2));
+                  views.setOnClickPendingIntent(R.id.widget_next,
+                          actionIntent(context, PlaybackEngine.ACTION_NEXT, 3));
+                  Intent launch = context.getPackageManager()
+                          .getLaunchIntentForPackage(context.getPackageName());
+                  if (launch != null) {
+                      int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                      if (Build.VERSION.SDK_INT >= 23) {
+                          flags |= PendingIntent.FLAG_IMMUTABLE;
+                      }
+                      views.setOnClickPendingIntent(R.id.widget_root,
+                              PendingIntent.getActivity(context, 4, launch, flags));
+                  }
+                  return views;
+              }
+
+              private static PendingIntent actionIntent(Context context,
+                      String action, int requestCode) {
+                  Intent intent = new Intent(context, PlaybackReceiver.class);
+                  intent.setAction(action);
+                  int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                  if (Build.VERSION.SDK_INT >= 23) {
+                      flags |= PendingIntent.FLAG_IMMUTABLE;
+                  }
+                  return PendingIntent.getBroadcast(
+                          context, requestCode, intent, flags);
+              }
+          }
+          '''
+          with open(os.path.join(pkg_dir, "VeloToneWidget.java"), "w", encoding="utf-8") as f:
+              f.write(java_source)
+          layout_dir = "android/app/src/main/res/layout"
+          xml_dir = "android/app/src/main/res/xml"
+          drawable_dir = "android/app/src/main/res/drawable"
+          for d in [layout_dir, xml_dir, drawable_dir]:
+              os.makedirs(d, exist_ok=True)
+          layout = r'''<?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/widget_root"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="horizontal"
+              android:gravity="center_vertical"
+              android:padding="12dp"
+              android:background="@drawable/velotone_widget_bg">
+              <LinearLayout
+                  android:layout_width="0dp"
+                  android:layout_height="wrap_content"
+                  android:layout_weight="1"
+                  android:orientation="vertical">
+                  <TextView
+                      android:id="@+id/widget_title"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:maxLines="1"
+                      android:ellipsize="end"
+                      android:text="VeloTone"
+                      android:textColor="#E6EEFC"
+                      android:textSize="15sp"
+                      android:textStyle="bold" />
+                  <TextView
+                      android:id="@+id/widget_artist"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:maxLines="1"
+                      android:ellipsize="end"
+                      android:text=""
+                      android:textColor="#8494AD"
+                      android:textSize="12sp" />
+              </LinearLayout>
+              <ImageButton
+                  android:id="@+id/widget_previous"
+                  android:layout_width="44dp"
+                  android:layout_height="44dp"
+                  android:background="?android:attr/selectableItemBackgroundBorderless"
+                  android:contentDescription="Previous"
+                  android:src="@android:drawable/ic_media_previous" />
+              <ImageButton
+                  android:id="@+id/widget_play_pause"
+                  android:layout_width="48dp"
+                  android:layout_height="48dp"
+                  android:background="?android:attr/selectableItemBackgroundBorderless"
+                  android:contentDescription="Play or pause"
+                  android:src="@android:drawable/ic_media_play" />
+              <ImageButton
+                  android:id="@+id/widget_next"
+                  android:layout_width="44dp"
+                  android:layout_height="44dp"
+                  android:background="?android:attr/selectableItemBackgroundBorderless"
+                  android:contentDescription="Next"
+                  android:src="@android:drawable/ic_media_next" />
+          </LinearLayout>
+          '''
+          with open(os.path.join(layout_dir, "velotone_widget.xml"), "w", encoding="utf-8") as f:
+              f.write(layout)
+          info = r'''<?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="180dp"
+              android:minHeight="56dp"
+              android:targetCellWidth="4"
+              android:targetCellHeight="1"
+              android:updatePeriodMillis="0"
+              android:initialLayout="@layout/velotone_widget"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen"
+              android:description="@string/app_name" />
+          '''
+          with open(os.path.join(xml_dir, "velotone_widget_info.xml"), "w", encoding="utf-8") as f:
+              f.write(info)
+          bg = r'''<?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <corners android:radius="18dp" />
+              <solid android:color="#0D1524" />
+              <stroke android:width="1dp" android:color="#1D2C47" />
+          </shape>
+          '''
+          with open(os.path.join(drawable_dir, "velotone_widget_bg.xml"), "w", encoding="utf-8") as f:
+              f.write(bg)
+          print("VeloToneWidget + layout/info/background installed")
+          PYEOF
+
       - name: Inject the AdMob App ID, media permissions and background-playback permissions into AndroidManifest.xml
         run: |
           python3 - <<'PYEOF'
@@ -4891,6 +5650,23 @@ jobs:
                       '                <action android:name="com.velotone.playback.STOP" />',
                       1)
                   print("PlaybackReceiver STOP action added to AndroidManifest.xml")
+          # V25 home-screen widget receiver.
+          if 'com.velotone.offlineapp.VeloToneWidget' not in xml:
+              widget_receiver = (
+                  '        <receiver android:name="com.velotone.offlineapp.VeloToneWidget"\n'
+                  '            android:exported="false"\n'
+                  '            android:label="VeloTone">\n'
+                  '            <intent-filter>\n'
+                  '                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />\n'
+                  '            </intent-filter>\n'
+                  '            <meta-data android:name="android.appwidget.provider"\n'
+                  '                android:resource="@xml/velotone_widget_info" />\n'
+                  '        </receiver>\n'
+              )
+              xml = xml.replace("</application>", widget_receiver + "    </application>", 1)
+              print("VeloToneWidget receiver injected into AndroidManifest.xml")
+          else:
+              print("VeloToneWidget receiver already present in AndroidManifest.xml")
           if "com.google.android.gms.ads.APPLICATION_ID" in xml:
               print("AdMob App ID already present in AndroidManifest.xml")
           else:
