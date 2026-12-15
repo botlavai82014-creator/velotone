@@ -4545,7 +4545,7 @@ jobs:
                               conn.setReadTimeout(timeoutMs);
                               conn.setInstanceFollowRedirects(true);
                               conn.setRequestProperty("User-Agent",
-                                      "VeloTone/25 (Android; lyrics)");
+                                      "VeloTone/26 (Android; lyrics)");
                               conn.setRequestProperty("Accept",
                                       "application/json, text/plain, */*");
                               int status = conn.getResponseCode();
@@ -4807,7 +4807,7 @@ jobs:
               sys.exit(1)
           PYEOF
 
-      - name: Remove lyrics AI, stamp version 25
+      - name: Remove lyrics AI, stamp version 26
         # V23 FINAL lyrics round (owner order 2026-12-13): AI
         # alignment is removed ENTIRELY — no model download, no
         # "Use AI" option, no ONNX code path. Lyrics use server /
@@ -4817,7 +4817,7 @@ jobs:
         # AlignmentPlugin.java from projects built by older
         # rounds, strips its MainActivity registration, removes
         # the ONNX Runtime (and old Vosk) dependency so the APK
-        # shrinks, stamps versionCode/versionName 25, and keeps
+        # shrinks, stamps versionCode/versionName 26, and keeps
         # both ARM ABIs. Idempotent; runs on every build.
         run: |
           python3 - <<'PYEOF'
@@ -4846,13 +4846,13 @@ jobs:
                   gradle = re.sub(r"[^\n]*" + dep + r"[^\n]*\n", "", gradle)
                   changed = True
                   print(dep + " removed from app/build.gradle (AI removed in v23)")
-          # V25 version stamp: versionCode/versionName 25 so every
+          # V26 version stamp: versionCode/versionName 26 so every
           # APK states its version and installs over the previous.
-          gradle, _n = re.subn(r"versionCode\s+\d+", "versionCode 25", gradle, count=1)
-          gradle, _n2 = re.subn(r'versionName\s+"[^"]*"', 'versionName "25"', gradle, count=1)
+          gradle, _n = re.subn(r"versionCode\s+\d+", "versionCode 26", gradle, count=1)
+          gradle, _n2 = re.subn(r'versionName\s+"[^"]*"', 'versionName "26"', gradle, count=1)
           if _n or _n2:
               changed = True
-              print("versionCode/versionName set to 25")
+              print("versionCode/versionName set to 26")
           if "abiFilters" not in gradle:
               anchor = "defaultConfig {"
               if anchor not in gradle:
