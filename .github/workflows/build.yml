@@ -764,7 +764,9 @@ jobs:
         # pick, or the file path from a manual pick -- the same
         # access the app already holds for playback, so NO extra
         # permission), downscales it to a <=512px thumbnail in the
-        # app's cache folder, and returns the thumbnail path. Song
+        # app's permanent files folder (filesDir -- cacheDir is
+        # purgeable and caused the broken-thumbnail bug), and
+        # returns the thumbnail path. Song
         # bytes are never copied; only the small derived thumbnail
         # is cached, keyed by the file reference, so repeat plays
         # show artwork instantly. The web layer (artwork.ts) asks
@@ -805,8 +807,9 @@ jobs:
            * no extra permission) and resolves the path of a cached
            * <=512px JPEG thumbnail of the file's embedded cover, or
            * an empty path when the file has none. The song itself is
-           * never copied; only the derived thumbnail is cached in
-           * the app's cache folder, keyed by a hash of the reference,
+           * never copied; only the derived thumbnail is kept in
+           * the app's permanent files folder, keyed by a hash of
+           * the reference,
            * so repeat plays are instant. Extraction runs on a
            * background thread and every failure resolves empty --
            * artwork must never delay or break playback.
@@ -837,7 +840,14 @@ jobs:
 
               private String extract(String ref) {
                   try {
-                      File dir = new File(getContext().getCacheDir(), "artwork");
+                      // filesDir, NOT cacheDir (2026-12-21, version 27):
+                      // Android purges cacheDir under storage pressure,
+                      // which left the web layer holding dead thumbnail
+                      // addresses and rows showing broken-image icons.
+                      // The web layer forgets old /cache/artwork/ paths
+                      // and re-extracts once into this permanent folder;
+                      // a thumb missing here is rebuilt below as before.
+                      File dir = new File(getContext().getFilesDir(), "artwork");
                       if (!dir.exists()) {
                           dir.mkdirs();
                       }
@@ -1257,6 +1267,10 @@ jobs:
                *  at tap time. */
               public static final String ACTION_TOGGLE_PLAY_PAUSE =
                       "com.velotone.playback.TOGGLE_PLAY_PAUSE";
+              /** Favourites widget row tap (2026-12-21): start the
+               *  tapped favourite natively, favourites as queue. */
+              public static final String ACTION_PLAY_FAVOURITE =
+                      "com.velotone.playback.PLAY_FAVOURITE";
               private static final int[] EQ_FREQS_HZ = {60, 230, 910, 3600, 14000};
 
               private static final Object LOCK = new Object();
@@ -1996,14 +2010,10 @@ jobs:
                               boolean playingNow = active
                                       ? (isPlayerPlayingLocked() || wantPlay)
                                       : mirrorIsPlaying;
-                              // V25 home-screen widget follows the same state.
-                              try {
-                                  Track widgetTrack = currentTrackLocked();
-                                  VeloToneWidget.updateAll(appContext,
-                                          widgetTrack != null ? widgetTrack.title : "VeloTone",
-                                          widgetTrack != null ? widgetTrack.artist : "",
-                                          playingNow);
-                              } catch (Exception ignored) {}
+                              // All home-screen widgets follow the
+                              // same state (original + the four
+                              // 2026-12-21 styles).
+                              pushWidgetLocked();
                               if (!playingNow && !notificationDismissed) {
                                   // Paused: detach from foreground
                                   // so the panel is dismissible
@@ -2527,6 +2537,11 @@ jobs:
                       if (ACTION_DISMISSED.equals(action)
                               || ACTION_STOP.equals(action)) {
                           handleDismissedLocked(context);
+                          return;
+                      }
+                      if (ACTION_PLAY_FAVOURITE.equals(action)) {
+                          playFavouriteLocked(context, intent != null
+                                  ? intent.getStringExtra("trackId") : null);
                           return;
                       }
                       // Real state BEFORE any takeover load, so a
@@ -4028,15 +4043,29 @@ jobs:
                   }
               }
 
-              private static String lastWidgetKey = null;
+              private static final android.os.Handler widgetHandler =
+                      new android.os.Handler(android.os.Looper.getMainLooper());
+              private static final Runnable widgetTick = new Runnable() {
+                  @Override
+                  public void run() {
+                      synchronized (LOCK) {
+                          pushWidgetLocked();
+                      }
+                  }
+              };
 
-              /** Home-screen widget follows every state change
-               *  (2026-12-21 fix). Before, the widget was only
+              /** Home-screen widgets follow every state change
+               *  (2026-12-21 fix, extended the same day to the
+               *  four new styles). Before, the widget was only
                *  pushed when the service started, so its song
                *  and play/pause icon went stale as soon as
                *  anything changed in the app or the panel.
-               *  Deduped on title/artist/playing so the 5 s
-               *  persist tick never spams RemoteViews. */
+               *  VeloToneWidgets dedupes on track/state/5 s
+               *  progress bucket/lyrics line/cover, so the ~1 s
+               *  JS tick and the 5 s persist tick never spam
+               *  RemoteViews, and it returns when the next
+               *  lyrics line lands so the Lyrics widget wakes
+               *  exactly then — no polling, WebView or not. */
               private static void pushWidgetLocked() {
                   try {
                       Track track = currentTrackLocked();
@@ -4044,13 +4073,76 @@ jobs:
                       boolean playing = active
                               ? (isPlayerPlayingLocked() || (wantPlay && !prepared))
                               : mirrorIsPlaying;
-                      String key = track.title + "|" + track.artist
-                              + "|" + playing;
-                      if (key.equals(lastWidgetKey)) return;
-                      lastWidgetKey = key;
-                      VeloToneWidget.updateAll(appContext,
-                              track.title, track.artist, playing);
+                      double position = active
+                              ? currentPositionLocked()
+                              : extrapolatedPositionLocked();
+                      double duration = track.durationSec;
+                      if (active && prepared && player != null) {
+                          try {
+                              int ms = player.getDuration();
+                              if (ms > 0) duration = ms / 1000.0;
+                          } catch (Exception ignored) {}
+                      }
+                      long nextLineMs = VeloToneWidgets.onPlaybackState(
+                              appContext, track.id, track.title,
+                              track.artist, playing, position, duration,
+                              speed, currentCoverBitmapLocked());
+                      widgetHandler.removeCallbacks(widgetTick);
+                      if (playing && nextLineMs > 0) {
+                          widgetHandler.postDelayed(widgetTick, nextLineMs);
+                      }
                   } catch (Exception ignored) {}
+              }
+
+              /** Favourites widget tap: the synced favourites
+               *  become the queue and the tapped song starts on
+               *  the native engine — the same activation an
+               *  in-app play uses, so notification, widget and
+               *  background behaviour are identical, with no JS
+               *  needed. An unknown/removed favourite does
+               *  nothing rather than playing the wrong song. */
+              private static void playFavouriteLocked(Context context,
+                      String trackId) {
+                  try {
+                      if (context != null) {
+                          appContext = context.getApplicationContext();
+                      }
+                      if (appContext == null || trackId == null) return;
+                      org.json.JSONArray items =
+                              VeloToneWidgets.favourites(appContext);
+                      List<Track> parsed = new ArrayList<Track>();
+                      int start = -1;
+                      for (int i = 0; i < items.length(); i++) {
+                          JSONObject item = items.optJSONObject(i);
+                          if (item == null) continue;
+                          Track track = new Track();
+                          track.id = item.optString("id", "");
+                          track.title = item.optString("title", "");
+                          track.artist = item.optString("artist", "");
+                          track.ref = item.optString("ref", "");
+                          track.cover = item.optString("cover", "");
+                          track.durationSec = item.optDouble("durationSec", 0);
+                          if (track.ref.length() == 0) continue;
+                          if (track.id.equals(trackId)) start = parsed.size();
+                          parsed.add(track);
+                      }
+                      if (start < 0 || parsed.isEmpty()) return;
+                      queue = parsed;
+                      index = start;
+                      mirrorPositionSec = 0;
+                      mirrorIsPlaying = true;
+                      mirrorUpdatedAtMs = System.currentTimeMillis();
+                      active = true;
+                      notificationDismissed = false;
+                      createSessionLocked();
+                      ensureServiceLocked();
+                      registerNoisyReceiverLocked();
+                      loadTrackLocked(index, 0, true);
+                      persistMirrorLocked(true);
+                      pushWidgetLocked();
+                  } catch (Exception ex) {
+                      Log.w(TAG, "favourite widget play failed", ex);
+                  }
               }
 
               private static void updateSessionLocked() {
@@ -4649,6 +4741,29 @@ jobs:
                   } catch (Exception ignored) {
                       call.resolve(new JSObject());
                   }
+              }
+
+              /** Favourites for the Favourites widget (web storage
+               *  is the source; native only stores + renders). */
+              @PluginMethod
+              public void syncWidgetFavourites(PluginCall call) {
+                  try {
+                      JSONObject data = call.getData();
+                      VeloToneWidgets.saveFavourites(getContext(),
+                              data != null ? data.optJSONArray("favourites")
+                                      : null);
+                  } catch (Exception ignored) {}
+                  call.resolve();
+              }
+
+              /** Current song's timed-lyrics timeline for the
+               *  Lyrics widget, read-only (widget-sync.ts). */
+              @PluginMethod
+              public void syncWidgetLyrics(PluginCall call) {
+                  try {
+                      VeloToneWidgets.saveLyrics(getContext(), call.getData());
+                  } catch (Exception ignored) {}
+                  call.resolve();
               }
 
               @PluginMethod
@@ -5552,6 +5667,994 @@ jobs:
           with open(os.path.join(drawable_dir, "velotone_widget_bg.xml"), "w", encoding="utf-8") as f:
               f.write(bg)
           print("VeloToneWidget + layout/info/background installed")
+          PYEOF
+
+      - name: Install the four widget styles (Big Cover, Minimal, Favourites, Lyrics)
+        # 2026-12-21: Rakib picked all four preview styles.
+        # Real native AppWidget providers NEXT TO the original
+        # v25 widget (kept working): Big Cover 4x2 (cover,
+        # progress, transport), Minimal 4x1 pill, Favourites
+        # (real favourite songs, tap to play), Lyrics Line
+        # (previous/current/next line). Playback state is pushed
+        # by PlaybackEngine on every change; every play/pause
+        # sends ACTION_TOGGLE_PLAY_PAUSE so the engine decides
+        # from the real state on tap. Favourites and the timed
+        # lyrics timeline are synced read-only from the web layer
+        # (widget-sync.ts); the engine wakes the lyrics widget
+        # exactly at the next line instead of polling. Receivers
+        # are declared here, idempotently, one per style.
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          FILES = {}
+          FILES["android/app/src/main/java/com/velotone/offlineapp/VeloToneBigCoverWidget.java"] = r'''package com.velotone.offlineapp;
+          
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.Context;
+          
+          /** VeloTone widget style (2026-12-21): Big Cover (4 x 2): large cover, song, progress, transport.
+           *  State and rendering live in VeloToneWidgets; buttons go to the
+           *  native playback engine, which checks the real state on tap. */
+          public class VeloToneBigCoverWidget extends AppWidgetProvider {
+              @Override
+              public void onUpdate(Context context, AppWidgetManager manager,
+                      int[] appWidgetIds) {
+                  try {
+                      for (int id : appWidgetIds) {
+                          manager.updateAppWidget(id, VeloToneWidgets.bigCoverViews(context));
+                      }
+                  } catch (Exception ignored) {}
+              }
+          }
+          '''
+          FILES["android/app/src/main/java/com/velotone/offlineapp/VeloToneFavouritesWidget.java"] = r'''package com.velotone.offlineapp;
+          
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.Context;
+          
+          /** VeloTone widget style (2026-12-21): Favourites: real favourite songs, tap one to play it.
+           *  State and rendering live in VeloToneWidgets; buttons go to the
+           *  native playback engine, which checks the real state on tap. */
+          public class VeloToneFavouritesWidget extends AppWidgetProvider {
+              @Override
+              public void onUpdate(Context context, AppWidgetManager manager,
+                      int[] appWidgetIds) {
+                  try {
+                      for (int id : appWidgetIds) {
+                          manager.updateAppWidget(id, VeloToneWidgets.favouritesViews(context));
+                      }
+                  } catch (Exception ignored) {}
+              }
+          }
+          '''
+          FILES["android/app/src/main/java/com/velotone/offlineapp/VeloToneLyricsWidget.java"] = r'''package com.velotone.offlineapp;
+          
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.Context;
+          
+          /** VeloTone widget style (2026-12-21): Lyrics Line: the line being sung, with the lines around it.
+           *  State and rendering live in VeloToneWidgets; buttons go to the
+           *  native playback engine, which checks the real state on tap. */
+          public class VeloToneLyricsWidget extends AppWidgetProvider {
+              @Override
+              public void onUpdate(Context context, AppWidgetManager manager,
+                      int[] appWidgetIds) {
+                  try {
+                      for (int id : appWidgetIds) {
+                          manager.updateAppWidget(id, VeloToneWidgets.lyricsViews(context));
+                      }
+                  } catch (Exception ignored) {}
+              }
+          }
+          '''
+          FILES["android/app/src/main/java/com/velotone/offlineapp/VeloToneMinimalWidget.java"] = r'''package com.velotone.offlineapp;
+          
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.Context;
+          
+          /** VeloTone widget style (2026-12-21): Minimal (4 x 1): play/pause, song, next.
+           *  State and rendering live in VeloToneWidgets; buttons go to the
+           *  native playback engine, which checks the real state on tap. */
+          public class VeloToneMinimalWidget extends AppWidgetProvider {
+              @Override
+              public void onUpdate(Context context, AppWidgetManager manager,
+                      int[] appWidgetIds) {
+                  try {
+                      for (int id : appWidgetIds) {
+                          manager.updateAppWidget(id, VeloToneWidgets.minimalViews(context));
+                      }
+                  } catch (Exception ignored) {}
+              }
+          }
+          '''
+          FILES["android/app/src/main/java/com/velotone/offlineapp/VeloToneWidgets.java"] = r'''package com.velotone.offlineapp;
+          
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.view.View;
+          import android.widget.RemoteViews;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          
+          /**
+           * Shared state + rendering for the four widget styles added
+           * 2026-12-21 (Big Cover, Minimal, Favourites, Lyrics Line),
+           * next to the original v25 widget (VeloToneWidget), which keeps
+           * working unchanged.
+           *
+           * Playback state is pushed by PlaybackEngine on every state
+           * change (and its 5 s persist tick), never polled. Every
+           * play/pause button sends ACTION_TOGGLE_PLAY_PAUSE, so the
+           * engine decides from the REAL state at tap time — the same
+           * 2026-12-21 fix as the original widget; a stale view can never
+           * send the wrong action. The Lyrics widget reads the timed
+           * timeline the web layer synced (read-only) and the engine wakes
+           * it exactly at the next line, so there is no battery-heavy
+           * polling and the line keeps moving with the WebView gone.
+           * Favourites come from the same sync; a row tap starts the
+           * native engine on that song (favourites as the queue).
+           *
+           * Everything is guarded: a widget failure must never break
+           * playback.
+           */
+          public final class VeloToneWidgets {
+              private static final String PREFS = "velotone-widget";
+              private static final String COVER_FILE = "widget-cover.jpg";
+              private static String lastKey = null;
+              private static String lastTrackKey = null;
+          
+              private VeloToneWidgets() {}
+          
+              private static SharedPreferences prefs(Context context) {
+                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              }
+          
+              // ---- engine state push -------------------------------------
+          
+              /**
+               * Records the engine's real state and refreshes whichever
+               * widgets actually changed. Returns the milliseconds until
+               * the next lyrics line while playing (so the engine can wake
+               * the Lyrics widget exactly then), or -1 when no wake is
+               * needed. Deduped on track/state/5 s progress bucket/lyrics
+               * line/cover, so the ~1 s JS tick never spams RemoteViews.
+               */
+              public static long onPlaybackState(Context context, String trackId,
+                      String title, String artist, boolean playing,
+                      double positionSec, double durationSec, double speed,
+                      Bitmap cover) {
+                  if (context == null) return -1;
+                  try {
+                      SharedPreferences p = prefs(context);
+                      String id = trackId != null ? trackId : "";
+                      boolean trackChanged = !id.equals(p.getString("trackId", ""));
+                      if (trackChanged) {
+                          // Never show the previous song's cover.
+                          try { new File(context.getFilesDir(), COVER_FILE).delete(); }
+                          catch (Exception ignored) {}
+                          p.edit().putString("coverFor", "").apply();
+                      }
+                      if (cover != null && !id.equals(p.getString("coverFor", ""))) {
+                          saveCover(context, cover);
+                          p.edit().putString("coverFor", id).apply();
+                      }
+                      p.edit()
+                              .putString("trackId", id)
+                              .putString("title", title != null ? title : "VeloTone")
+                              .putString("artist", artist != null ? artist : "")
+                              .putBoolean("playing", playing)
+                              .putFloat("positionSec", (float) Math.max(0, positionSec))
+                              .putFloat("durationSec", (float) Math.max(0, durationSec))
+                              .putFloat("speed", (float) (speed > 0 ? speed : 1))
+                              .putLong("stateAtMs", System.currentTimeMillis())
+                              .apply();
+                      int line = lyricsIndex(p, id, positionSec);
+                      String key = id + "|" + playing + "|"
+                              + (long) (Math.max(0, positionSec) / 5) + "|" + line
+                              + "|" + (durationSec > 0) + "|"
+                              + p.getString("coverFor", "");
+                      String trackKey = id + "|" + playing + "|" + title;
+                      if (!trackKey.equals(lastTrackKey)) {
+                          lastTrackKey = trackKey;
+                          VeloToneWidget.updateAll(context, title, artist, playing);
+                          updateFavourites(context);
+                      }
+                      if (!key.equals(lastKey)) {
+                          lastKey = key;
+                          updateBigCover(context);
+                          updateMinimal(context);
+                          updateLyrics(context);
+                      }
+                      if (!playing) return -1;
+                      double next = nextLyricsTime(p, id, positionSec);
+                      if (next < 0) return -1;
+                      double rate = speed > 0 ? speed : 1;
+                      long delay = (long) ((next - positionSec) * 1000 / rate) + 60;
+                      return Math.max(120, Math.min(delay, 10 * 60 * 1000));
+                  } catch (Exception ignored) {
+                      return -1;
+                  }
+              }
+          
+              private static void saveCover(Context context, Bitmap cover) {
+                  FileOutputStream out = null;
+                  try {
+                      Bitmap bitmap = cover;
+                      if (bitmap.getWidth() > 384 || bitmap.getHeight() > 384) {
+                          float scale = 384f / Math.max(bitmap.getWidth(),
+                                  bitmap.getHeight());
+                          bitmap = Bitmap.createScaledBitmap(bitmap,
+                                  Math.max(1, Math.round(bitmap.getWidth() * scale)),
+                                  Math.max(1, Math.round(bitmap.getHeight() * scale)),
+                                  true);
+                      }
+                      out = new FileOutputStream(
+                              new File(context.getFilesDir(), COVER_FILE));
+                      bitmap.compress(Bitmap.CompressFormat.JPEG, 88, out);
+                  } catch (Exception ignored) {
+                  } finally {
+                      if (out != null) {
+                          try { out.close(); } catch (Exception ignored) {}
+                      }
+                  }
+              }
+          
+              private static Bitmap coverBitmap(Context context) {
+                  try {
+                      File file = new File(context.getFilesDir(), COVER_FILE);
+                      if (!file.exists()) return null;
+                      return BitmapFactory.decodeFile(file.getAbsolutePath());
+                  } catch (Exception ignored) {
+                      return null;
+                  }
+              }
+          
+              // ---- web-layer sync (favourites + lyrics timeline) ---------
+          
+              public static void saveFavourites(Context context, JSONArray favourites) {
+                  if (context == null) return;
+                  try {
+                      prefs(context).edit()
+                              .putString("favourites",
+                                      favourites != null ? favourites.toString() : "[]")
+                              .apply();
+                      updateFavourites(context);
+                  } catch (Exception ignored) {}
+              }
+          
+              public static JSONArray favourites(Context context) {
+                  try {
+                      return new JSONArray(prefs(context).getString("favourites", "[]"));
+                  } catch (Exception ignored) {
+                      return new JSONArray();
+                  }
+              }
+          
+              public static void saveLyrics(Context context, JSONObject timeline) {
+                  if (context == null || timeline == null) return;
+                  try {
+                      prefs(context).edit()
+                              .putString("lyrics", timeline.toString())
+                              .apply();
+                      lastKey = null;
+                      updateLyrics(context);
+                  } catch (Exception ignored) {}
+              }
+          
+              private static JSONArray lyricsLines(SharedPreferences p, String trackId) {
+                  try {
+                      JSONObject timeline = new JSONObject(p.getString("lyrics", "{}"));
+                      if (trackId == null || trackId.length() == 0
+                              || !trackId.equals(timeline.optString("trackId", ""))) {
+                          return null;
+                      }
+                      JSONArray lines = timeline.optJSONArray("lines");
+                      return lines != null && lines.length() > 0 ? lines : null;
+                  } catch (Exception ignored) {
+                      return null;
+                  }
+              }
+          
+              private static int lyricsIndex(SharedPreferences p, String trackId,
+                      double positionSec) {
+                  JSONArray lines = lyricsLines(p, trackId);
+                  if (lines == null) return -2;
+                  int found = -1;
+                  for (int i = 0; i < lines.length(); i++) {
+                      JSONObject line = lines.optJSONObject(i);
+                      if (line == null) continue;
+                      if (line.optDouble("t", 0) <= positionSec) found = i;
+                      else break;
+                  }
+                  return found;
+              }
+          
+              private static double nextLyricsTime(SharedPreferences p, String trackId,
+                      double positionSec) {
+                  JSONArray lines = lyricsLines(p, trackId);
+                  if (lines == null) return -1;
+                  for (int i = 0; i < lines.length(); i++) {
+                      JSONObject line = lines.optJSONObject(i);
+                      if (line != null && line.optDouble("t", 0) > positionSec) {
+                          return line.optDouble("t", 0);
+                      }
+                  }
+                  return -1;
+              }
+          
+              /** Real position right now: the last pushed state, run forward
+               *  at the playback speed while playing. */
+              private static double positionNow(SharedPreferences p) {
+                  double pos = p.getFloat("positionSec", 0);
+                  if (p.getBoolean("playing", false)) {
+                      long elapsed = System.currentTimeMillis() - p.getLong("stateAtMs", 0);
+                      if (elapsed > 0) {
+                          pos += elapsed / 1000.0 * p.getFloat("speed", 1);
+                      }
+                  }
+                  double duration = p.getFloat("durationSec", 0);
+                  if (duration > 0) pos = Math.min(pos, duration);
+                  return Math.max(0, pos);
+              }
+          
+              // ---- shared view helpers -----------------------------------
+          
+              private static PendingIntent actionIntent(Context context, String action,
+                      int requestCode) {
+                  Intent intent = new Intent(context, PlaybackReceiver.class);
+                  intent.setAction(action);
+                  int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                  if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+                  return PendingIntent.getBroadcast(context, requestCode, intent, flags);
+              }
+          
+              private static void openApp(Context context, RemoteViews views, int viewId,
+                      int requestCode) {
+                  Intent launch = context.getPackageManager()
+                          .getLaunchIntentForPackage(context.getPackageName());
+                  if (launch == null) return;
+                  int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                  if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+                  views.setOnClickPendingIntent(viewId,
+                          PendingIntent.getActivity(context, requestCode, launch, flags));
+              }
+          
+              /** Previous / toggle / next. The toggle NEVER carries a baked
+               *  PLAY or PAUSE: the engine reads the real state on tap. */
+              private static void transport(Context context, RemoteViews views,
+                      int previousId, int playPauseId, int nextId, boolean playing,
+                      int base) {
+                  if (previousId != 0) {
+                      views.setOnClickPendingIntent(previousId, actionIntent(context,
+                              PlaybackEngine.ACTION_PREVIOUS, base));
+                  }
+                  views.setImageViewResource(playPauseId,
+                          playing ? R.drawable.vt_ic_pause_dark : R.drawable.vt_ic_play_dark);
+                  views.setOnClickPendingIntent(playPauseId, actionIntent(context,
+                          PlaybackEngine.ACTION_TOGGLE_PLAY_PAUSE, base + 1));
+                  if (nextId != 0) {
+                      views.setOnClickPendingIntent(nextId, actionIntent(context,
+                              PlaybackEngine.ACTION_NEXT, base + 2));
+                  }
+              }
+          
+              private static String title(SharedPreferences p) {
+                  String title = p.getString("title", "VeloTone");
+                  return title != null && title.length() > 0 ? title : "VeloTone";
+              }
+          
+              private static boolean hasSong(SharedPreferences p) {
+                  String id = p.getString("trackId", "");
+                  return id != null && id.length() > 0;
+              }
+          
+              private static String clock(double sec) {
+                  long total = Math.max(0, (long) sec);
+                  long m = total / 60;
+                  long s = total % 60;
+                  return m + ":" + (s < 10 ? "0" : "") + s;
+              }
+          
+              private static void push(Context context, Class<?> provider,
+                      RemoteViews views) {
+                  try {
+                      AppWidgetManager manager = AppWidgetManager.getInstance(context);
+                      int[] ids = manager.getAppWidgetIds(
+                              new ComponentName(context, provider));
+                      for (int id : ids) manager.updateAppWidget(id, views);
+                  } catch (Exception ignored) {}
+              }
+          
+              // ---- 1. Big Cover (4 x 2) ----------------------------------
+          
+              public static void updateBigCover(Context context) {
+                  try { push(context, VeloToneBigCoverWidget.class, bigCoverViews(context)); }
+                  catch (Exception ignored) {}
+              }
+          
+              static RemoteViews bigCoverViews(Context context) {
+                  SharedPreferences p = prefs(context);
+                  RemoteViews views = new RemoteViews(context.getPackageName(),
+                          R.layout.velotone_widget_big);
+                  boolean playing = p.getBoolean("playing", false);
+                  double position = positionNow(p);
+                  double duration = p.getFloat("durationSec", 0);
+                  views.setTextViewText(R.id.big_title, title(p));
+                  String artist = p.getString("artist", "");
+                  views.setTextViewText(R.id.big_artist, hasSong(p)
+                          ? (artist != null && artist.length() > 0
+                                  ? artist : "VeloTone")
+                          : "Tap to open VeloTone");
+                  Bitmap cover = hasSong(p) ? coverBitmap(context) : null;
+                  if (cover != null) {
+                      views.setImageViewBitmap(R.id.big_cover, cover);
+                  } else {
+                      views.setImageViewResource(R.id.big_cover, R.drawable.vt_cover_disc);
+                  }
+                  views.setProgressBar(R.id.big_progress, 1000,
+                          duration > 0
+                                  ? (int) Math.max(0, Math.min(1000,
+                                          position / duration * 1000))
+                                  : 0,
+                          false);
+                  views.setTextViewText(R.id.big_time,
+                          duration > 0 ? clock(position) + " / " + clock(duration) : "");
+                  transport(context, views, R.id.big_previous, R.id.big_play_pause,
+                          R.id.big_next, playing, 110);
+                  openApp(context, views, R.id.big_root, 113);
+                  return views;
+              }
+          
+              // ---- 2. Minimal (4 x 1) ------------------------------------
+          
+              public static void updateMinimal(Context context) {
+                  try { push(context, VeloToneMinimalWidget.class, minimalViews(context)); }
+                  catch (Exception ignored) {}
+              }
+          
+              static RemoteViews minimalViews(Context context) {
+                  SharedPreferences p = prefs(context);
+                  RemoteViews views = new RemoteViews(context.getPackageName(),
+                          R.layout.velotone_widget_minimal);
+                  views.setTextViewText(R.id.min_title, title(p));
+                  String artist = p.getString("artist", "");
+                  views.setTextViewText(R.id.min_artist, hasSong(p)
+                          && artist != null && artist.length() > 0
+                          ? artist : "Tap to open VeloTone");
+                  transport(context, views, 0, R.id.min_play_pause, R.id.min_next,
+                          p.getBoolean("playing", false), 120);
+                  openApp(context, views, R.id.min_root, 123);
+                  return views;
+              }
+          
+              // ---- 3. Favourites -----------------------------------------
+          
+              public static void updateFavourites(Context context) {
+                  try { push(context, VeloToneFavouritesWidget.class, favouritesViews(context)); }
+                  catch (Exception ignored) {}
+              }
+          
+              static RemoteViews favouritesViews(Context context) {
+                  SharedPreferences p = prefs(context);
+                  RemoteViews views = new RemoteViews(context.getPackageName(),
+                          R.layout.velotone_widget_favourites);
+                  int[] rows = {R.id.fav_row_0, R.id.fav_row_1, R.id.fav_row_2,
+                          R.id.fav_row_3, R.id.fav_row_4, R.id.fav_row_5};
+                  int[] titles = {R.id.fav_title_0, R.id.fav_title_1, R.id.fav_title_2,
+                          R.id.fav_title_3, R.id.fav_title_4, R.id.fav_title_5};
+                  int[] artists = {R.id.fav_artist_0, R.id.fav_artist_1, R.id.fav_artist_2,
+                          R.id.fav_artist_3, R.id.fav_artist_4, R.id.fav_artist_5};
+                  int[] marks = {R.id.fav_mark_0, R.id.fav_mark_1, R.id.fav_mark_2,
+                          R.id.fav_mark_3, R.id.fav_mark_4, R.id.fav_mark_5};
+                  JSONArray favourites = favourites(context);
+                  String currentId = p.getString("trackId", "");
+                  boolean playing = p.getBoolean("playing", false);
+                  int shown = 0;
+                  for (int i = 0; i < rows.length; i++) {
+                      JSONObject song = i < favourites.length()
+                              ? favourites.optJSONObject(i) : null;
+                      if (song == null) {
+                          views.setViewVisibility(rows[i], View.GONE);
+                          continue;
+                      }
+                      shown++;
+                      views.setViewVisibility(rows[i], View.VISIBLE);
+                      String id = song.optString("id", "");
+                      views.setTextViewText(titles[i], song.optString("title", ""));
+                      views.setTextViewText(artists[i], song.optString("artist", ""));
+                      boolean current = id.length() > 0 && id.equals(currentId);
+                      views.setImageViewResource(marks[i], current && playing
+                              ? R.drawable.vt_ic_pause_cyan : R.drawable.vt_ic_play_cyan);
+                      views.setTextColor(titles[i], current ? 0xFF22D3EE : 0xFFE6EEFC);
+                      if (current) {
+                          // The song already loaded: a plain real-state
+                          // toggle, never a restart from zero.
+                          views.setOnClickPendingIntent(rows[i], actionIntent(context,
+                                  PlaybackEngine.ACTION_TOGGLE_PLAY_PAUSE, 130 + i));
+                      } else {
+                          Intent intent = new Intent(context, PlaybackReceiver.class);
+                          intent.setAction(PlaybackEngine.ACTION_PLAY_FAVOURITE);
+                          intent.putExtra("trackId", id);
+                          intent.setData(Uri.parse("velotone://favourite/" + i));
+                          int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                          if (Build.VERSION.SDK_INT >= 23) {
+                              flags |= PendingIntent.FLAG_IMMUTABLE;
+                          }
+                          views.setOnClickPendingIntent(rows[i], PendingIntent
+                                  .getBroadcast(context, 130 + i, intent, flags));
+                      }
+                  }
+                  views.setViewVisibility(R.id.fav_empty,
+                          shown == 0 ? View.VISIBLE : View.GONE);
+                  openApp(context, views, R.id.fav_header, 139);
+                  return views;
+              }
+          
+              // ---- 4. Lyrics Line ----------------------------------------
+          
+              public static void updateLyrics(Context context) {
+                  try { push(context, VeloToneLyricsWidget.class, lyricsViews(context)); }
+                  catch (Exception ignored) {}
+              }
+          
+              static RemoteViews lyricsViews(Context context) {
+                  SharedPreferences p = prefs(context);
+                  RemoteViews views = new RemoteViews(context.getPackageName(),
+                          R.layout.velotone_widget_lyrics);
+                  boolean playing = p.getBoolean("playing", false);
+                  String trackId = p.getString("trackId", "");
+                  JSONArray lines = lyricsLines(p, trackId);
+                  String previous = "";
+                  String current;
+                  String next = "";
+                  if (!hasSong(p)) {
+                      current = "VeloTone";
+                      next = "Tap to open and play a song";
+                  } else if (lines == null) {
+                      current = title(p);
+                      next = "No timed lyrics for this song yet";
+                  } else {
+                      int index = lyricsIndex(p, trackId, positionNow(p));
+                      if (index < 0) {
+                          current = title(p);
+                          next = lineText(lines, 0);
+                      } else {
+                          previous = lineText(lines, index - 1);
+                          current = lineText(lines, index);
+                          next = lineText(lines, index + 1);
+                      }
+                  }
+                  views.setTextViewText(R.id.lyr_previous, previous);
+                  views.setTextViewText(R.id.lyr_current, current);
+                  views.setTextViewText(R.id.lyr_next, next);
+                  transport(context, views, R.id.lyr_btn_previous, R.id.lyr_play_pause,
+                          R.id.lyr_btn_next, playing, 140);
+                  openApp(context, views, R.id.lyr_header, 143);
+                  return views;
+              }
+          
+              private static String lineText(JSONArray lines, int index) {
+                  if (index < 0 || index >= lines.length()) return "";
+                  JSONObject line = lines.optJSONObject(index);
+                  return line != null ? line.optString("text", "") : "";
+              }
+          }
+          '''
+          FILES["android/app/src/main/res/layout/velotone_widget_big.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/big_root" android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="horizontal" android:gravity="center_vertical" android:padding="14dp"
+              android:background="@drawable/vt_widget_bg">
+              <ImageView android:id="@+id/big_cover" android:layout_width="104dp" android:layout_height="104dp"
+                  android:scaleType="centerCrop" android:contentDescription="Album cover"
+                  android:src="@drawable/vt_cover_disc" />
+              <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                  android:orientation="vertical" android:layout_marginStart="14dp">
+                  <TextView android:id="@+id/big_title" android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:maxLines="1" android:ellipsize="end" android:text="VeloTone"
+                      android:textColor="#E6EEFC" android:textSize="18sp" android:textStyle="bold" />
+                  <TextView android:id="@+id/big_artist" android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:maxLines="1" android:ellipsize="end" android:text=""
+                      android:textColor="#8494AD" android:textSize="13sp" />
+                  <ProgressBar android:id="@+id/big_progress" style="?android:attr/progressBarStyleHorizontal"
+                      android:layout_width="match_parent" android:layout_height="6dp" android:layout_marginTop="10dp"
+                      android:max="1000" android:progress="0" android:progressDrawable="@drawable/vt_progress" />
+                  <TextView android:id="@+id/big_time" android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:text="" android:textColor="#8494AD" android:textSize="11sp" />
+                  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:orientation="horizontal" android:gravity="center">
+                          <ImageButton android:id="@+id/big_previous" android:layout_width="44dp" android:layout_height="44dp"
+                          android:padding="8dp" android:background="?android:attr/selectableItemBackgroundBorderless"
+                          android:contentDescription="Previous" android:src="@drawable/vt_ic_previous" />
+                          <ImageButton android:id="@+id/big_play_pause" android:layout_width="52dp" android:layout_height="52dp"
+                          android:padding="13dp" android:background="@drawable/vt_play_circle"
+                          android:contentDescription="Play or pause" android:src="@drawable/vt_ic_play_dark" />
+                          <ImageButton android:id="@+id/big_next" android:layout_width="44dp" android:layout_height="44dp"
+                          android:padding="8dp" android:background="?android:attr/selectableItemBackgroundBorderless"
+                          android:contentDescription="Next" android:src="@drawable/vt_ic_next" />
+                  </LinearLayout>
+              </LinearLayout>
+          </LinearLayout>
+          '''
+          FILES["android/app/src/main/res/layout/velotone_widget_favourites.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="vertical" android:padding="14dp" android:background="@drawable/vt_widget_bg">
+              <LinearLayout android:id="@+id/fav_header" android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:orientation="horizontal" android:gravity="center_vertical" android:paddingBottom="6dp">
+                  <ImageView android:layout_width="20dp" android:layout_height="20dp" android:contentDescription=""
+                      android:src="@drawable/vt_ic_heart" />
+                  <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:layout_marginStart="8dp" android:text="Favourites"
+                      android:textColor="#F472B6" android:textSize="16sp" android:textStyle="bold" />
+              </LinearLayout>
+              <TextView android:id="@+id/fav_empty" android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:text="No favourites yet. Tap the heart on a song in VeloTone."
+                  android:textColor="#8494AD" android:textSize="13sp" android:visibility="gone" />
+              <LinearLayout android:id="@+id/fav_row_0" android:layout_width="match_parent" android:layout_height="0dp"
+                  android:layout_weight="1" android:orientation="horizontal" android:gravity="center_vertical"
+                  android:background="?android:attr/selectableItemBackground">
+                  <ImageView android:layout_width="30dp" android:layout_height="30dp" android:contentDescription=""
+                      android:src="@drawable/vt_cover_disc" />
+                  <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                      android:orientation="vertical" android:layout_marginStart="10dp">
+                      <TextView android:id="@+id/fav_title_0" android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text=""
+                          android:textColor="#E6EEFC" android:textSize="14sp" android:textStyle="bold" />
+                      <TextView android:id="@+id/fav_artist_0" android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text=""
+                          android:textColor="#8494AD" android:textSize="11sp" />
+                  </LinearLayout>
+                  <ImageView android:id="@+id/fav_mark_0" android:layout_width="26dp" android:layout_height="26dp"
+                      android:contentDescription="Play" android:src="@drawable/vt_ic_play_cyan" />
+              </LinearLayout>
+              <LinearLayout android:id="@+id/fav_row_1" android:layout_width="match_parent" android:layout_height="0dp"
+                  android:layout_weight="1" android:orientation="horizontal" android:gravity="center_vertical"
+                  android:background="?android:attr/selectableItemBackground">
+                  <ImageView android:layout_width="30dp" android:layout_height="30dp" android:contentDescription=""
+                      android:src="@drawable/vt_cover_disc" />
+                  <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                      android:orientation="vertical" android:layout_marginStart="10dp">
+                      <TextView android:id="@+id/fav_title_1" android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text=""
+                          android:textColor="#E6EEFC" android:textSize="14sp" android:textStyle="bold" />
+                      <TextView android:id="@+id/fav_artist_1" android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text=""
+                          android:textColor="#8494AD" android:textSize="11sp" />
+                  </LinearLayout>
+                  <ImageView android:id="@+id/fav_mark_1" android:layout_width="26dp" android:layout_height="26dp"
+                      android:contentDescription="Play" android:src="@drawable/vt_ic_play_cyan" />
+              </LinearLayout>
+              <LinearLayout android:id="@+id/fav_row_2" android:layout_width="match_parent" android:layout_height="0dp"
+                  android:layout_weight="1" android:orientation="horizontal" android:gravity="center_vertical"
+                  android:background="?android:attr/selectableItemBackground">
+                  <ImageView android:layout_width="30dp" android:layout_height="30dp" android:contentDescription=""
+                      android:src="@drawable/vt_cover_disc" />
+                  <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                      android:orientation="vertical" android:layout_marginStart="10dp">
+                      <TextView android:id="@+id/fav_title_2" android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text=""
+                          android:textColor="#E6EEFC" android:textSize="14sp" android:textStyle="bold" />
+                      <TextView android:id="@+id/fav_artist_2" android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text=""
+                          android:textColor="#8494AD" android:textSize="11sp" />
+                  </LinearLayout>
+                  <ImageView android:id="@+id/fav_mark_2" android:layout_width="26dp" android:layout_height="26dp"
+                      android:contentDescription="Play" android:src="@drawable/vt_ic_play_cyan" />
+              </LinearLayout>
+              <LinearLayout android:id="@+id/fav_row_3" android:layout_width="match_parent" android:layout_height="0dp"
+                  android:layout_weight="1" android:orientation="horizontal" android:gravity="center_vertical"
+                  android:background="?android:attr/selectableItemBackground">
+                  <ImageView android:layout_width="30dp" android:layout_height="30dp" android:contentDescription=""
+                      android:src="@drawable/vt_cover_disc" />
+                  <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                      android:orientation="vertical" android:layout_marginStart="10dp">
+                      <TextView android:id="@+id/fav_title_3" android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text=""
+                          android:textColor="#E6EEFC" android:textSize="14sp" android:textStyle="bold" />
+                      <TextView android:id="@+id/fav_artist_3" android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text=""
+                          android:textColor="#8494AD" android:textSize="11sp" />
+                  </LinearLayout>
+                  <ImageView android:id="@+id/fav_mark_3" android:layout_width="26dp" android:layout_height="26dp"
+                      android:contentDescription="Play" android:src="@drawable/vt_ic_play_cyan" />
+              </LinearLayout>
+              <LinearLayout android:id="@+id/fav_row_4" android:layout_width="match_parent" android:layout_height="0dp"
+                  android:layout_weight="1" android:orientation="horizontal" android:gravity="center_vertical"
+                  android:background="?android:attr/selectableItemBackground">
+                  <ImageView android:layout_width="30dp" android:layout_height="30dp" android:contentDescription=""
+                      android:src="@drawable/vt_cover_disc" />
+                  <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                      android:orientation="vertical" android:layout_marginStart="10dp">
+                      <TextView android:id="@+id/fav_title_4" android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text=""
+                          android:textColor="#E6EEFC" android:textSize="14sp" android:textStyle="bold" />
+                      <TextView android:id="@+id/fav_artist_4" android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text=""
+                          android:textColor="#8494AD" android:textSize="11sp" />
+                  </LinearLayout>
+                  <ImageView android:id="@+id/fav_mark_4" android:layout_width="26dp" android:layout_height="26dp"
+                      android:contentDescription="Play" android:src="@drawable/vt_ic_play_cyan" />
+              </LinearLayout>
+              <LinearLayout android:id="@+id/fav_row_5" android:layout_width="match_parent" android:layout_height="0dp"
+                  android:layout_weight="1" android:orientation="horizontal" android:gravity="center_vertical"
+                  android:background="?android:attr/selectableItemBackground">
+                  <ImageView android:layout_width="30dp" android:layout_height="30dp" android:contentDescription=""
+                      android:src="@drawable/vt_cover_disc" />
+                  <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                      android:orientation="vertical" android:layout_marginStart="10dp">
+                      <TextView android:id="@+id/fav_title_5" android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text=""
+                          android:textColor="#E6EEFC" android:textSize="14sp" android:textStyle="bold" />
+                      <TextView android:id="@+id/fav_artist_5" android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text=""
+                          android:textColor="#8494AD" android:textSize="11sp" />
+                  </LinearLayout>
+                  <ImageView android:id="@+id/fav_mark_5" android:layout_width="26dp" android:layout_height="26dp"
+                      android:contentDescription="Play" android:src="@drawable/vt_ic_play_cyan" />
+              </LinearLayout>
+          </LinearLayout>
+          '''
+          FILES["android/app/src/main/res/layout/velotone_widget_lyrics.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="vertical" android:padding="14dp" android:background="@drawable/vt_widget_bg">
+              <LinearLayout android:id="@+id/lyr_header" android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:orientation="horizontal" android:gravity="center_vertical">
+                  <ImageView android:layout_width="20dp" android:layout_height="20dp" android:contentDescription=""
+                      android:src="@drawable/vt_ic_note" />
+                  <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:layout_marginStart="8dp" android:text="Lyrics"
+                      android:textColor="#A78BFA" android:textSize="16sp" android:textStyle="bold" />
+              </LinearLayout>
+              <LinearLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1"
+                  android:orientation="vertical" android:gravity="center_vertical">
+                  <TextView android:id="@+id/lyr_previous" android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:maxLines="1" android:ellipsize="end" android:text=""
+                      android:textColor="#5D6C88" android:textSize="13sp" />
+                  <TextView android:id="@+id/lyr_current" android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:maxLines="2" android:ellipsize="end" android:text="VeloTone"
+                      android:paddingTop="4dp" android:paddingBottom="4dp"
+                      android:textColor="#FFFFFF" android:textSize="18sp" android:textStyle="bold" />
+                  <TextView android:id="@+id/lyr_next" android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:maxLines="1" android:ellipsize="end" android:text=""
+                      android:textColor="#8494AD" android:textSize="13sp" />
+              </LinearLayout>
+              <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:orientation="horizontal" android:gravity="center">
+                  <ImageButton android:id="@+id/lyr_btn_previous" android:layout_width="44dp" android:layout_height="44dp"
+                          android:padding="8dp" android:background="?android:attr/selectableItemBackgroundBorderless"
+                          android:contentDescription="Previous" android:src="@drawable/vt_ic_previous" />
+                  <ImageButton android:id="@+id/lyr_play_pause" android:layout_width="50dp" android:layout_height="50dp"
+                          android:padding="12dp" android:background="@drawable/vt_play_circle"
+                          android:contentDescription="Play or pause" android:src="@drawable/vt_ic_play_dark" />
+                  <ImageButton android:id="@+id/lyr_btn_next" android:layout_width="44dp" android:layout_height="44dp"
+                          android:padding="8dp" android:background="?android:attr/selectableItemBackgroundBorderless"
+                          android:contentDescription="Next" android:src="@drawable/vt_ic_next" />
+              </LinearLayout>
+          </LinearLayout>
+          '''
+          FILES["android/app/src/main/res/layout/velotone_widget_minimal.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/min_root" android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="horizontal" android:gravity="center_vertical"
+              android:paddingStart="10dp" android:paddingEnd="14dp" android:background="@drawable/vt_widget_pill">
+              <ImageButton android:id="@+id/min_play_pause" android:layout_width="50dp" android:layout_height="50dp"
+                          android:padding="12dp" android:background="@drawable/vt_play_circle"
+                          android:contentDescription="Play or pause" android:src="@drawable/vt_ic_play_dark" />
+              <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                  android:orientation="vertical" android:layout_marginStart="12dp">
+                  <TextView android:id="@+id/min_title" android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:maxLines="1" android:ellipsize="end" android:text="VeloTone"
+                      android:textColor="#E6EEFC" android:textSize="16sp" android:textStyle="bold" />
+                  <TextView android:id="@+id/min_artist" android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:maxLines="1" android:ellipsize="end" android:text="Tap to open VeloTone"
+                      android:textColor="#8494AD" android:textSize="12sp" />
+              </LinearLayout>
+              <ImageButton android:id="@+id/min_next" android:layout_width="46dp" android:layout_height="46dp"
+                          android:padding="8dp" android:background="?android:attr/selectableItemBackgroundBorderless"
+                          android:contentDescription="Next" android:src="@drawable/vt_ic_next" />
+          </LinearLayout>
+          '''
+          FILES["android/app/src/main/res/xml/velotone_widget_big_info.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="250dp" android:minHeight="110dp"
+              android:targetCellWidth="4" android:targetCellHeight="2"
+              android:updatePeriodMillis="0"
+              android:initialLayout="@layout/velotone_widget_big"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen"
+              android:description="@string/app_name" />
+          '''
+          FILES["android/app/src/main/res/xml/velotone_widget_favourites_info.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="180dp" android:minHeight="180dp"
+              android:targetCellWidth="3" android:targetCellHeight="3"
+              android:updatePeriodMillis="0"
+              android:initialLayout="@layout/velotone_widget_favourites"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen"
+              android:description="@string/app_name" />
+          '''
+          FILES["android/app/src/main/res/xml/velotone_widget_lyrics_info.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="180dp" android:minHeight="110dp"
+              android:targetCellWidth="3" android:targetCellHeight="2"
+              android:updatePeriodMillis="0"
+              android:initialLayout="@layout/velotone_widget_lyrics"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen"
+              android:description="@string/app_name" />
+          '''
+          FILES["android/app/src/main/res/xml/velotone_widget_minimal_info.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="250dp" android:minHeight="56dp"
+              android:targetCellWidth="4" android:targetCellHeight="1"
+              android:updatePeriodMillis="0"
+              android:initialLayout="@layout/velotone_widget_minimal"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen"
+              android:description="@string/app_name" />
+          '''
+          FILES["android/app/src/main/res/drawable/vt_cover_disc.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item>
+                  <shape android:shape="rectangle">
+                      <corners android:radius="14dp" />
+                      <gradient android:startColor="#22D3EE" android:centerColor="#3B82F6" android:endColor="#8B5CF6" android:angle="315" />
+                  </shape>
+              </item>
+              <item android:left="26dp" android:top="26dp" android:right="26dp" android:bottom="26dp">
+                  <shape android:shape="oval">
+                      <solid android:color="#0A0F1F" />
+                      <stroke android:width="2dp" android:color="#E6EEFC" />
+                  </shape>
+              </item>
+              <item android:left="44dp" android:top="44dp" android:right="44dp" android:bottom="44dp">
+                  <shape android:shape="oval"><solid android:color="#E6EEFC" /></shape>
+              </item>
+          </layer-list>
+          '''
+          FILES["android/app/src/main/res/drawable/vt_ic_heart.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#F472B6" android:pathData="M12,21.35l-1.45,-1.32C5.4,15.36 2,12.28 2,8.5 2,5.42 4.42,3 7.5,3c1.74,0 3.41,0.81 4.5,2.09C13.09,3.81 14.76,3 16.5,3 19.58,3 22,5.42 22,8.5c0,3.78 -3.4,6.86 -8.55,11.54L12,21.35z" />
+          </vector>
+          '''
+          FILES["android/app/src/main/res/drawable/vt_ic_next.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#E6EEFC" android:pathData="M6,6l8.5,6L6,18zM16,6h2v12h-2z" />
+          </vector>
+          '''
+          FILES["android/app/src/main/res/drawable/vt_ic_note.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#A78BFA" android:pathData="M12,3v10.55c-0.59,-0.34 -1.27,-0.55 -2,-0.55 -2.21,0 -4,1.79 -4,4s1.79,4 4,4 4,-1.79 4,-4V7h4V3h-6z" />
+          </vector>
+          '''
+          FILES["android/app/src/main/res/drawable/vt_ic_pause_cyan.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#22D3EE" android:pathData="M6,5h4v14H6zM14,5h4v14h-4z" />
+          </vector>
+          '''
+          FILES["android/app/src/main/res/drawable/vt_ic_pause_dark.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#04202B" android:pathData="M6,5h4v14H6zM14,5h4v14h-4z" />
+          </vector>
+          '''
+          FILES["android/app/src/main/res/drawable/vt_ic_play_cyan.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#22D3EE" android:pathData="M8,5v14l11,-7z" />
+          </vector>
+          '''
+          FILES["android/app/src/main/res/drawable/vt_ic_play_dark.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#04202B" android:pathData="M8,5v14l11,-7z" />
+          </vector>
+          '''
+          FILES["android/app/src/main/res/drawable/vt_ic_previous.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#E6EEFC" android:pathData="M18,6l-8.5,6L18,18zM6,6h2v12H6z" />
+          </vector>
+          '''
+          FILES["android/app/src/main/res/drawable/vt_play_circle.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+              <gradient android:startColor="#22D3EE" android:endColor="#0EA5C6" android:angle="315" />
+          </shape>
+          '''
+          FILES["android/app/src/main/res/drawable/vt_progress.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:id="@android:id/background">
+                  <shape android:shape="rectangle">
+                      <corners android:radius="3dp" /><solid android:color="#26365A" />
+                  </shape>
+              </item>
+              <item android:id="@android:id/progress">
+                  <clip>
+                      <shape android:shape="rectangle">
+                          <corners android:radius="3dp" /><solid android:color="#22D3EE" />
+                      </shape>
+                  </clip>
+              </item>
+          </layer-list>
+          '''
+          FILES["android/app/src/main/res/drawable/vt_widget_bg.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <corners android:radius="22dp" />
+              <gradient android:startColor="#101A30" android:endColor="#0A0F1F" android:angle="315" />
+              <stroke android:width="1dp" android:color="#26365A" />
+          </shape>
+          '''
+          FILES["android/app/src/main/res/drawable/vt_widget_pill.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <corners android:radius="40dp" />
+              <gradient android:startColor="#1B2440" android:endColor="#12102B" android:angle="0" />
+              <stroke android:width="1dp" android:color="#3B4470" />
+          </shape>
+          '''
+          for path, content in FILES.items():
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(content)
+          manifest = "android/app/src/main/AndroidManifest.xml"
+          with open(manifest, "r", encoding="utf-8") as f:
+              xml = f.read()
+          styles = [
+              ("VeloToneBigCoverWidget", "VeloTone Big Cover", "velotone_widget_big_info"),
+              ("VeloToneMinimalWidget", "VeloTone Minimal", "velotone_widget_minimal_info"),
+              ("VeloToneFavouritesWidget", "VeloTone Favourites", "velotone_widget_favourites_info"),
+              ("VeloToneLyricsWidget", "VeloTone Lyrics", "velotone_widget_lyrics_info"),
+          ]
+          for cls, label, info in styles:
+              name = "com.velotone.offlineapp." + cls
+              if name in xml:
+                  print(cls + " receiver already present")
+                  continue
+              lines = [
+                  '        <receiver android:name="' + name + '"',
+                  '            android:exported="false"',
+                  '            android:label="' + label + '">',
+                  '            <intent-filter>',
+                  '                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />',
+                  '            </intent-filter>',
+                  '            <meta-data android:name="android.appwidget.provider"',
+                  '                android:resource="@xml/' + info + '" />',
+                  '        </receiver>',
+              ]
+              receiver = chr(10).join(lines) + chr(10)
+              xml = xml.replace("</application>", receiver + "    </application>", 1)
+              print(cls + " receiver injected into AndroidManifest.xml")
+          with open(manifest, "w", encoding="utf-8") as f:
+              f.write(xml)
+          print("Four widget styles installed:", len(FILES), "files")
           PYEOF
 
       - name: Inject the AdMob App ID, media permissions and background-playback permissions into AndroidManifest.xml
