@@ -1245,6 +1245,18 @@ jobs:
               public static final String ACTION_MEDIA_BUTTON = "com.velotone.playback.MEDIA_BUTTON";
               public static final String ACTION_DISMISSED = "com.velotone.playback.DISMISSED";
               public static final String ACTION_STOP = "com.velotone.playback.STOP";
+              /** Widget play/pause (2026-12-21 fix): the widget
+               *  button always sends THIS, never a baked-in PLAY
+               *  or PAUSE. A widget view can be stale (state
+               *  changed in the app, from the panel, or while the
+               *  process was dead), and a baked action then did
+               *  the wrong thing — playing but the button sent
+               *  PLAY (no pause), or paused but it sent PAUSE
+               *  (no play), which is exactly the two device
+               *  reports. The engine decides from the REAL state
+               *  at tap time. */
+              public static final String ACTION_TOGGLE_PLAY_PAUSE =
+                      "com.velotone.playback.TOGGLE_PLAY_PAUSE";
               private static final int[] EQ_FREQS_HZ = {60, 230, 910, 3600, 14000};
 
               private static final Object LOCK = new Object();
@@ -2517,15 +2529,23 @@ jobs:
                           handleDismissedLocked(context);
                           return;
                       }
+                      // Real state BEFORE any takeover load, so a
+                      // widget toggle decides from what the user
+                      // is actually hearing right now.
+                      boolean wasPlaying = active
+                              ? (isPlayerPlayingLocked() || wantPlay)
+                              : mirrorIsPlaying;
                       if (!active) {
                           if (index < 0 || index >= queue.size()) {
                               loadPersistedMirrorLocked();
+                              wasPlaying = mirrorIsPlaying;
                           }
                           if (index < 0 || index >= queue.size()
                                   || !ensureTakeover(context)) {
                               String forward = null;
                               if (ACTION_PLAY.equals(action)) forward = "music-controls-play";
                               else if (ACTION_PAUSE.equals(action)) forward = "music-controls-pause";
+                              else if (ACTION_TOGGLE_PLAY_PAUSE.equals(action)) forward = "music-controls-toggle-play-pause";
                               else if (ACTION_NEXT.equals(action)) forward = "music-controls-next";
                               else if (ACTION_PREVIOUS.equals(action)) forward = "music-controls-previous";
                               if (forward != null && webAliveLocked()
@@ -2540,6 +2560,12 @@ jobs:
                               playLocked();
                           } else if (ACTION_PAUSE.equals(action)) {
                               pauseLocked();
+                          } else if (ACTION_TOGGLE_PLAY_PAUSE.equals(action)) {
+                              // Widget tap: pause what is playing,
+                              // play what is paused — decided here,
+                              // never by the widget's stale view.
+                              if (wasPlaying) pauseLocked();
+                              else playLocked();
                           } else if (ACTION_NEXT.equals(action)) {
                               advanceLocked(1, false);
                           } else if (ACTION_PREVIOUS.equals(action)) {
@@ -4002,7 +4028,33 @@ jobs:
                   }
               }
 
+              private static String lastWidgetKey = null;
+
+              /** Home-screen widget follows every state change
+               *  (2026-12-21 fix). Before, the widget was only
+               *  pushed when the service started, so its song
+               *  and play/pause icon went stale as soon as
+               *  anything changed in the app or the panel.
+               *  Deduped on title/artist/playing so the 5 s
+               *  persist tick never spams RemoteViews. */
+              private static void pushWidgetLocked() {
+                  try {
+                      Track track = currentTrackLocked();
+                      if (appContext == null || track == null) return;
+                      boolean playing = active
+                              ? (isPlayerPlayingLocked() || (wantPlay && !prepared))
+                              : mirrorIsPlaying;
+                      String key = track.title + "|" + track.artist
+                              + "|" + playing;
+                      if (key.equals(lastWidgetKey)) return;
+                      lastWidgetKey = key;
+                      VeloToneWidget.updateAll(appContext,
+                              track.title, track.artist, playing);
+                  } catch (Exception ignored) {}
+              }
+
               private static void updateSessionLocked() {
+                  pushWidgetLocked();
                   if (session == null) return;
                   Track track = currentTrackLocked();
                   if (track == null) return;
@@ -4545,7 +4597,7 @@ jobs:
                               conn.setReadTimeout(timeoutMs);
                               conn.setInstanceFollowRedirects(true);
                               conn.setRequestProperty("User-Agent",
-                                      "VeloTone/26 (Android; lyrics)");
+                                      "VeloTone/27 (Android; lyrics)");
                               conn.setRequestProperty("Accept",
                                       "application/json, text/plain, */*");
                               int status = conn.getResponseCode();
@@ -4807,7 +4859,7 @@ jobs:
               sys.exit(1)
           PYEOF
 
-      - name: Remove lyrics AI, stamp version 26
+      - name: Remove lyrics AI, stamp version 27
         # V23 FINAL lyrics round (owner order 2026-12-13): AI
         # alignment is removed ENTIRELY — no model download, no
         # "Use AI" option, no ONNX code path. Lyrics use server /
@@ -4817,7 +4869,7 @@ jobs:
         # AlignmentPlugin.java from projects built by older
         # rounds, strips its MainActivity registration, removes
         # the ONNX Runtime (and old Vosk) dependency so the APK
-        # shrinks, stamps versionCode/versionName 26, and keeps
+        # shrinks, stamps versionCode/versionName 27, and keeps
         # both ARM ABIs. Idempotent; runs on every build.
         run: |
           python3 - <<'PYEOF'
@@ -4846,13 +4898,13 @@ jobs:
                   gradle = re.sub(r"[^\n]*" + dep + r"[^\n]*\n", "", gradle)
                   changed = True
                   print(dep + " removed from app/build.gradle (AI removed in v23)")
-          # V26 version stamp: versionCode/versionName 26 so every
+          # V27 version stamp: versionCode/versionName 27 so every
           # APK states its version and installs over the previous.
-          gradle, _n = re.subn(r"versionCode\s+\d+", "versionCode 26", gradle, count=1)
-          gradle, _n2 = re.subn(r'versionName\s+"[^"]*"', 'versionName "26"', gradle, count=1)
+          gradle, _n = re.subn(r"versionCode\s+\d+", "versionCode 27", gradle, count=1)
+          gradle, _n2 = re.subn(r'versionName\s+"[^"]*"', 'versionName "27"', gradle, count=1)
           if _n or _n2:
               changed = True
-              print("versionCode/versionName set to 26")
+              print("versionCode/versionName set to 27")
           if "abiFilters" not in gradle:
               anchor = "defaultConfig {"
               if anchor not in gradle:
@@ -5373,10 +5425,14 @@ jobs:
                                   : android.R.drawable.ic_media_play);
                   views.setOnClickPendingIntent(R.id.widget_previous,
                           actionIntent(context, PlaybackEngine.ACTION_PREVIOUS, 1));
+                  // Always TOGGLE (2026-12-21 fix): this view may
+                  // be stale by tap time, so it must never carry
+                  // a baked-in PLAY or PAUSE — the engine reads
+                  // the real state when the tap arrives. The icon
+                  // above still shows the last pushed state.
                   views.setOnClickPendingIntent(R.id.widget_play_pause,
                           actionIntent(context,
-                                  playing ? PlaybackEngine.ACTION_PAUSE
-                                          : PlaybackEngine.ACTION_PLAY, 2));
+                                  PlaybackEngine.ACTION_TOGGLE_PLAY_PAUSE, 2));
                   views.setOnClickPendingIntent(R.id.widget_next,
                           actionIntent(context, PlaybackEngine.ACTION_NEXT, 3));
                   Intent launch = context.getPackageManager()
