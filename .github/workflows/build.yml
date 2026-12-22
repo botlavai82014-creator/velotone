@@ -3506,10 +3506,11 @@ jobs:
                       try {
                           eqOn = equalizer != null && equalizer.getEnabled();
                       } catch (Exception ignored) {}
-                      int playerSession = -1;
+                      int loggedPlayerSession = -1;
                       try {
                           if (player != null) {
-                              playerSession = player.getAudioSessionId();
+                              loggedPlayerSession =
+                                      player.getAudioSessionId();
                           }
                       } catch (Exception ignored) {}
                       Log.i(TAG, "effects bassLevel=" + bassLevel
@@ -3518,7 +3519,7 @@ jobs:
                               + " bassEnabled=" + bassOn
                               + " eqEnabled=" + eqOn
                               + " session=" + sessionId
-                              + " playerSession=" + playerSession);
+                              + " playerSession=" + loggedPlayerSession);
                   }
               }
 
