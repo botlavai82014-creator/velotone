@@ -1344,6 +1344,32 @@ jobs:
               private static boolean eqFailed = false;
               private static boolean bassFailed = false;
               private static boolean bassStrengthSupported = true;
+              // 2026-12-22 bass/slider repair state:
+              // - effectsSessionId: the session the live effect
+              //   objects were actually created on.
+              // - effectsBoundLive: the effects were created (or
+              //   recreated) while a real audio track was playing
+              //   on that session. Effects created on an EMPTY
+              //   generated session can silently never insert
+              //   into the track chain on Samsung — the volume
+              //   compensation (MediaPlayer.setVolume, always
+              //   works) applied while bass/EQ did nothing, which
+              //   is exactly the owner's "bass only lowers the
+              //   volume" report. Such effects are recreated
+              //   once, after playback is live.
+              // - target*/applied* pairs drive the parameter ramp
+              //   (effectRampTick): slider drags move targets,
+              //   hardware values glide in small steps instead of
+              //   jumping per tick (the repeated extra sounds).
+              private static int effectsSessionId = -1;
+              private static boolean effectsBoundLive = false;
+              private static short[] targetBandLevels = null;
+              private static int targetBassStrength = -1;
+              private static float targetVolumeValue = -1f;
+              private static float appliedVolumeValue = -1f;
+              private static double appliedSpeedValue = -1;
+              private static final android.os.Handler effectsHandler =
+                      new android.os.Handler(android.os.Looper.getMainLooper());
               private static Bitmap coverBitmap = null;
               private static String coverForRef = "";
               // Cover-art sequence guard (2026-12-12 stale-cover +
@@ -2689,11 +2715,19 @@ jobs:
                               if (options.has("bassLevel")) bassLevel = options.optDouble("bassLevel", bassLevel);
                               if (options.has("volume")) volume = clamp01(options.optDouble("volume", volume));
                               if (options.has("speed")) speed = clampSpeed(options.optDouble("speed", speed));
+                              double oldCrossfadeSec = crossfadeSec;
                               if (options.has("crossfadeSec")) crossfadeSec = Math.max(0, Math.min(12, options.optDouble("crossfadeSec", crossfadeSec)));
                               applyEffectsLocked();
                               applyVolumeLocked();
                               applySpeedLocked();
-                              scheduleCrossfadeCheckLocked();
+                              // Only when it changed: this command
+                              // runs on every slider tick, and
+                              // resetting the crossfade timer per
+                              // tick starved the check while
+                              // dragging (2026-12-22).
+                              if (crossfadeSec != oldCrossfadeSec) {
+                                  scheduleCrossfadeCheckLocked();
+                              }
                           }
                       } catch (Exception ex) {
                           Log.w(TAG, "command failed", ex);
@@ -2848,6 +2882,8 @@ jobs:
                       // effect gets one fresh retry per song.
                       eqFailed = false;
                       bassFailed = false;
+                      appliedSpeedValue = -1;
+                      appliedVolumeValue = -1f;
                       int sessionId = stableSessionIdLocked();
                       if (sessionId > 0) {
                           try {
@@ -3171,18 +3207,20 @@ jobs:
               }
 
               /** Partial preamp compensation in dB (always <= 0):
-               *  40% of the strongest EQ boost + 12% of the bass
-               *  shelf, capped at -4.5 dB. Full bass alone costs
-               *  ~1.4 dB in the mids while the low end rises ~10 dB
-               *  net — louder bass, no clipping, no volume drop
-               *  the owner can feel. Mirrors player.ts. */
+               *  40% of the strongest EQ boost + 7% of the bass
+               *  shelf, capped at -3.5 dB (2026-12-22: the old
+               *  12%/-4.5 dB cut was itself clearly audible while
+               *  the narrow shelf was not — half of the owner's
+               *  "bass only lowers the volume" report). Full bass
+               *  alone costs ~0.8 dB in the mids while the low
+               *  end rises ~11 dB net. Mirrors player.ts. */
               private static double compensationDb() {
                   double maxBoost = 0;
                   for (double gain : eqGains) {
                       maxBoost = Math.max(maxBoost, clampDb(gain));
                   }
-                  double offset = 0.4 * maxBoost + 0.12 * bassShelfDb();
-                  return offset <= 0 ? 0 : -Math.min(offset, 4.5);
+                  double offset = 0.4 * maxBoost + 0.07 * bassShelfDb();
+                  return offset <= 0 ? 0 : -Math.min(offset, 3.5);
               }
 
               private static void applyEffectsLocked() {
@@ -3218,8 +3256,59 @@ jobs:
               // (logcat tag VeloTonePlayback) and getStateJson
               // exposes it to Settings.
               private static void applyEffectsLocked(boolean force) {
-                  int sessionId = stableSessionIdLocked();
+                  // 2026-12-22 bass root-cause repair. The effects
+                  // used to be created on the generated session,
+                  // often BEFORE any audio track existed on it
+                  // (settings apply / onPrepared), and v25 only
+                  // re-asserted setEnabled() on those same objects.
+                  // On Samsung an effect created on an empty
+                  // session can silently never insert into the
+                  // track chain: getEnabled() reads true, the
+                  // volume compensation applies, and bass/EQ do
+                  // nothing — the owner's exact report. Now the
+                  // PLAYER's real session is the source of truth,
+                  // and effects that were created before a live
+                  // track (or on a different session) are released
+                  // and recreated once playback is live, so they
+                  // bind to the real track.
+                  int playerSession = -1;
+                  try {
+                      if (player != null && prepared) {
+                          playerSession = player.getAudioSessionId();
+                      }
+                  } catch (Exception ignored) {}
+                  int sessionId = playerSession > 0
+                          ? playerSession : stableSessionIdLocked();
                   if (sessionId <= 0) return;
+                  boolean liveTrack = player != null && prepared
+                          && isPlayerPlayingLocked();
+                  if ((bassBoost != null || equalizer != null)
+                          && (effectsSessionId != sessionId
+                                  || (!effectsBoundLive && liveTrack))) {
+                      Log.i(TAG, "effects recreate: boundSession="
+                              + effectsSessionId + " session=" + sessionId
+                              + " boundLive=" + effectsBoundLive);
+                      if (bassBoost != null) {
+                          try { bassBoost.release(); }
+                          catch (Exception ignored) {}
+                          bassBoost = null;
+                      }
+                      if (equalizer != null) {
+                          try { equalizer.release(); }
+                          catch (Exception ignored) {}
+                          equalizer = null;
+                      }
+                      appliedBandLevels = null;
+                      targetBandLevels = null;
+                      appliedBassStrength = -1;
+                      targetBassStrength = -1;
+                      appliedBassEnabled = false;
+                      appliedEqEnabled = false;
+                      effectsBoundLive = false;
+                      // A recreated effect must apply instantly,
+                      // not glide up from nothing.
+                      force = true;
+                  }
                   boolean bassWanted = bassLevel > 0.5;
                   boolean bassLive = false;
                   if (bassWanted && !bassFailed) {
@@ -3260,10 +3349,15 @@ jobs:
                               if (force || !actuallyEnabled) {
                                   bassBoost.setEnabled(true);
                               }
-                              if (force || strength != appliedBassStrength
-                                      || !actuallyEnabled) {
+                              targetBassStrength = strength;
+                              if (force || !actuallyEnabled
+                                      || appliedBassStrength < 0) {
                                   bassBoost.setStrength((short) strength);
                                   appliedBassStrength = strength;
+                              } else if (strength != appliedBassStrength) {
+                                  // Dragging: glide, don't jump
+                                  // (2026-12-22 slider-noise fix).
+                                  scheduleEffectRampLocked();
                               }
                               appliedBassEnabled = true;
                               bassLive = true;
@@ -3289,10 +3383,15 @@ jobs:
                   }
                   // EQ, independently guarded. V25: the low shelf
                   // stacks with BassBoost whenever bass is
-                  // wanted (see root cause 2 above), weighted
-                  // 0.6x when BassBoost is live, 0.85x when it
-                  // is not, combined low band capped at +12 dB
-                  // so it stays clean with the compensation.
+                  // wanted (see root cause 2 above). 2026-12-22:
+                  // weighted 0.8x when BassBoost is live, 1.0x
+                  // when it is not, and widened (full weight to
+                  // 160 Hz, tapering to 650 Hz — was 90/400 Hz):
+                  // a phone speaker cannot reproduce the deep
+                  // end the old shelf boosted, so even a working
+                  // chain sounded like nothing but the volume
+                  // compensation. Combined low band capped at
+                  // +12 dB so it stays clean.
                   boolean anyGain = false;
                   for (double gain : eqGains) {
                       if (Math.abs(gain) > 0.01) anyGain = true;
@@ -3329,18 +3428,22 @@ jobs:
                                   appliedBandLevels[i] = Short.MIN_VALUE;
                               }
                           }
-                          double shelfWeight = bassLive ? 0.6 : 0.85;
+                          double shelfWeight = bassLive ? 0.8 : 1.0;
+                          if (targetBandLevels == null
+                                  || targetBandLevels.length != bands) {
+                              targetBandLevels = new short[bands];
+                          }
                           for (short band = 0; band < bands; band++) {
                               int centerHz =
                                       equalizer.getCenterFreq(band) / 1000;
                               double gainDb = interpolatedGainDb(centerHz);
                               if (bassWanted) {
-                                  double weight = centerHz <= 90 ? 1.0
-                                          : centerHz >= 400 ? 0.0
+                                  double weight = centerHz <= 160 ? 1.0
+                                          : centerHz >= 650 ? 0.0
                                           : 1.0 - (Math.log(centerHz)
-                                                  - Math.log(90))
-                                                  / (Math.log(400)
-                                                  - Math.log(90));
+                                                  - Math.log(160))
+                                                  / (Math.log(650)
+                                                  - Math.log(160));
                                   gainDb = Math.max(-9, Math.min(12,
                                           gainDb + weight
                                                   * bassShelfDb()
@@ -3349,9 +3452,17 @@ jobs:
                               short level = (short) Math.max(range[0],
                                       Math.min(range[1],
                                               Math.round(gainDb * 100)));
-                              if (force || level != appliedBandLevels[band]) {
+                              targetBandLevels[band] = level;
+                              if (force
+                                      || appliedBandLevels[band]
+                                              == Short.MIN_VALUE) {
                                   equalizer.setBandLevel(band, level);
                                   appliedBandLevels[band] = level;
+                              } else if (level != appliedBandLevels[band]) {
+                                  // Dragging: glide in small steps
+                                  // via the ramp, never jump a
+                                  // whole band per slider tick.
+                                  scheduleEffectRampLocked();
                               }
                           }
                           boolean eqActuallyEnabled = false;
@@ -3382,6 +3493,10 @@ jobs:
                       } catch (Exception ignored) {}
                       appliedEqEnabled = false;
                   }
+                  if (bassBoost != null || equalizer != null) {
+                      effectsSessionId = sessionId;
+                      if (liveTrack) effectsBoundLive = true;
+                  }
                   if (force || bassWanted) {
                       boolean bassOn = false;
                       boolean eqOn = false;
@@ -3407,15 +3522,109 @@ jobs:
                   }
               }
 
+              // ---- parameter ramp (2026-12-22 slider-noise fix) --
+              // Dragging an EQ/bass/volume slider used to jump the
+              // hardware parameters in instant steps on every
+              // tick (setBandLevel / setStrength / setVolume),
+              // which the owner heard as repeated extra sounds
+              // through the music. Targets now move freely; the
+              // applied values glide toward them in small steps
+              // every 16 ms (band <= 1.2 dB, bass strength <= 100,
+              // volume <= 0.025 per step), so a drag sounds like
+              // one smooth sweep. Track starts / effect recreation
+              // still apply instantly (force), and the crossfade
+              // owns the volume while it runs.
+              private static final Runnable effectRampTick = new Runnable() {
+                  @Override public void run() {
+                      synchronized (LOCK) {
+                          boolean settled = true;
+                          try {
+                              if (equalizer != null
+                                      && targetBandLevels != null
+                                      && appliedBandLevels != null) {
+                                  int n = Math.min(targetBandLevels.length,
+                                          appliedBandLevels.length);
+                                  for (int band = 0; band < n; band++) {
+                                      int target = targetBandLevels[band];
+                                      int applied = appliedBandLevels[band];
+                                      if (applied == Short.MIN_VALUE) {
+                                          equalizer.setBandLevel(
+                                                  (short) band, (short) target);
+                                          appliedBandLevels[band] =
+                                                  (short) target;
+                                      } else if (applied != target) {
+                                          int step = Math.max(-120,
+                                                  Math.min(120, target - applied));
+                                          int next = applied + step;
+                                          equalizer.setBandLevel(
+                                                  (short) band, (short) next);
+                                          appliedBandLevels[band] =
+                                                  (short) next;
+                                          if (next != target) settled = false;
+                                      }
+                                  }
+                              }
+                              if (bassBoost != null
+                                      && targetBassStrength >= 0
+                                      && appliedBassStrength >= 0
+                                      && appliedBassStrength
+                                              != targetBassStrength) {
+                                  int step = Math.max(-100, Math.min(100,
+                                          targetBassStrength
+                                                  - appliedBassStrength));
+                                  int next = appliedBassStrength + step;
+                                  bassBoost.setStrength((short) next);
+                                  appliedBassStrength = next;
+                                  if (next != targetBassStrength) {
+                                      settled = false;
+                                  }
+                              }
+                              if (player != null && !crossfading
+                                      && targetVolumeValue >= 0
+                                      && appliedVolumeValue >= 0
+                                      && Math.abs(targetVolumeValue
+                                              - appliedVolumeValue) > 0.001f) {
+                                  float diff = targetVolumeValue
+                                          - appliedVolumeValue;
+                                  float step = Math.max(-0.025f,
+                                          Math.min(0.025f, diff));
+                                  appliedVolumeValue += step;
+                                  player.setVolume(appliedVolumeValue,
+                                          appliedVolumeValue);
+                                  if (Math.abs(targetVolumeValue
+                                          - appliedVolumeValue) > 0.001f) {
+                                      settled = false;
+                                  }
+                              }
+                          } catch (Exception ignored) {}
+                          if (!settled) {
+                              effectsHandler.postDelayed(this, 16);
+                          }
+                      }
+                  }
+              };
+
+              private static void scheduleEffectRampLocked() {
+                  effectsHandler.removeCallbacks(effectRampTick);
+                  effectsHandler.postDelayed(effectRampTick, 16);
+              }
+
               /** Playback speed 0.5-2x, pitch preserved (v25),
-               *  via Android's own PlaybackParams. */
+               *  via Android's own PlaybackParams. Applied only
+               *  when the speed actually changed (2026-12-22):
+               *  the settings command runs on every EQ/bass
+               *  slider tick, and calling setPlaybackParams per
+               *  tick — even with the same speed — churns the
+               *  audio pipeline audibly while dragging. */
               private static void applySpeedLocked() {
                   if (player == null || !prepared) return;
                   if (Build.VERSION.SDK_INT < 23) return;
+                  if (Math.abs(speed - appliedSpeedValue) < 0.001) return;
                   try {
                       player.setPlaybackParams(new PlaybackParams()
                               .setSpeed((float) speed)
                               .setPitch(1.0f));
+                      appliedSpeedValue = speed;
                   } catch (Exception ex) {
                       Log.w(TAG, "setSpeed failed", ex);
                   }
@@ -3717,9 +3926,14 @@ jobs:
                       bassBoost = null;
                   }
                   appliedBandLevels = null;
+                  targetBandLevels = null;
                   appliedEqEnabled = false;
                   appliedBassStrength = -1;
+                  targetBassStrength = -1;
                   appliedBassEnabled = false;
+                  effectsSessionId = -1;
+                  effectsBoundLive = false;
+                  effectsHandler.removeCallbacks(effectRampTick);
                   eqFailed = false;
                   bassFailed = false;
               }
@@ -3733,7 +3947,22 @@ jobs:
                       double comp = Math.pow(10, compensationDb() / 20.0);
                       float value = (float) (volume * comp
                               * (ducked ? 0.3 : 1.0));
-                      player.setVolume(value, value);
+                      targetVolumeValue = value;
+                      // Small changes (slider drags, compensation
+                      // following the bass/EQ sliders) glide via
+                      // the ramp instead of stepping per tick —
+                      // part of the 2026-12-22 slider-noise fix.
+                      // First apply, ducking and big jumps stay
+                      // instant, and the crossfade owns volume
+                      // while it runs.
+                      if (crossfading || appliedVolumeValue < 0
+                              || Math.abs(value - appliedVolumeValue) > 0.3f) {
+                          player.setVolume(value, value);
+                          appliedVolumeValue = value;
+                      } else if (Math.abs(value - appliedVolumeValue)
+                              > 0.001f) {
+                          scheduleEffectRampLocked();
+                      }
                   } catch (Exception ignored) {}
               }
 
@@ -5642,6 +5871,80 @@ jobs:
           '''
           with open(os.path.join(layout_dir, "velotone_widget.xml"), "w", encoding="utf-8") as f:
               f.write(layout)
+          # 2026-12-22 picker preview (owner report: the picker
+          # showed only the app icon + size, unlike Poweramp).
+          # previewLayout (Android 12+) is a static sample of the
+          # real widget; previewImage covers older pickers.
+          preview_layout = r'''<?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="horizontal"
+              android:gravity="center_vertical"
+              android:padding="12dp"
+              android:background="@drawable/velotone_widget_bg">
+              <LinearLayout
+                  android:layout_width="0dp"
+                  android:layout_height="wrap_content"
+                  android:layout_weight="1"
+                  android:orientation="vertical">
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:maxLines="1"
+                      android:ellipsize="end"
+                      android:text="Song name"
+                      android:textColor="#E6EEFC"
+                      android:textSize="15sp"
+                      android:textStyle="bold" />
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:maxLines="1"
+                      android:ellipsize="end"
+                      android:text="Artist name"
+                      android:textColor="#8494AD"
+                      android:textSize="12sp" />
+              </LinearLayout>
+              <ImageView
+                  android:layout_width="44dp"
+                  android:layout_height="44dp"
+                  android:contentDescription=""
+                  android:src="@android:drawable/ic_media_previous" />
+              <ImageView
+                  android:layout_width="48dp"
+                  android:layout_height="48dp"
+                  android:contentDescription=""
+                  android:src="@android:drawable/ic_media_play" />
+              <ImageView
+                  android:layout_width="44dp"
+                  android:layout_height="44dp"
+                  android:contentDescription=""
+                  android:src="@android:drawable/ic_media_next" />
+          </LinearLayout>
+          '''
+          with open("android/app/src/main/res/layout/velotone_widget_preview.xml", "w", encoding="utf-8") as f:
+              f.write(preview_layout)
+          preview_image = r'''<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="320dp" android:height="80dp"
+              android:viewportWidth="320" android:viewportHeight="80">
+              <path android:fillColor="#0D1524"
+                  android:pathData="M18,4h284a14,14 0,0 1,14 14v44a14,14 0,0 1,-14 14H18a14,14 0,0 1,-14 -14V18a14,14 0,0 1,14 -14z" />
+              <path android:fillColor="#E6EEFC"
+                  android:pathData="M20,26h120v9H20z" />
+              <path android:fillColor="#8494AD"
+                  android:pathData="M20,44h84v7H20z" />
+              <path android:fillColor="#22D3EE"
+                  android:pathData="M238,40m-17,0a17,17 0,1 1,34 0a17,17 0,1 1,-34 0" />
+              <path android:fillColor="#04202B"
+                  android:pathData="M233,31l14,9l-14,9z" />
+              <path android:fillColor="#E6EEFC"
+                  android:pathData="M196,31l-12,9l12,9zM278,31l12,9l-12,9z" />
+          </vector>
+          '''
+          with open("android/app/src/main/res/drawable/vt_preview_widget.xml", "w", encoding="utf-8") as f:
+              f.write(preview_image)
           info = r'''<?xml version="1.0" encoding="utf-8"?>
           <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
               android:minWidth="180dp"
@@ -5650,6 +5953,8 @@ jobs:
               android:targetCellHeight="1"
               android:updatePeriodMillis="0"
               android:initialLayout="@layout/velotone_widget"
+              android:previewLayout="@layout/velotone_widget_preview"
+              android:previewImage="@drawable/vt_preview_widget"
               android:resizeMode="horizontal|vertical"
               android:widgetCategory="home_screen"
               android:description="@string/app_name" />
@@ -6476,6 +6781,8 @@ jobs:
               android:targetCellWidth="4" android:targetCellHeight="2"
               android:updatePeriodMillis="0"
               android:initialLayout="@layout/velotone_widget_big"
+              android:previewLayout="@layout/velotone_widget_big_preview"
+              android:previewImage="@drawable/vt_preview_big"
               android:resizeMode="horizontal|vertical"
               android:widgetCategory="home_screen"
               android:description="@string/app_name" />
@@ -6486,6 +6793,8 @@ jobs:
               android:targetCellWidth="3" android:targetCellHeight="3"
               android:updatePeriodMillis="0"
               android:initialLayout="@layout/velotone_widget_favourites"
+              android:previewLayout="@layout/velotone_widget_favourites_preview"
+              android:previewImage="@drawable/vt_preview_favourites"
               android:resizeMode="horizontal|vertical"
               android:widgetCategory="home_screen"
               android:description="@string/app_name" />
@@ -6496,6 +6805,8 @@ jobs:
               android:targetCellWidth="3" android:targetCellHeight="2"
               android:updatePeriodMillis="0"
               android:initialLayout="@layout/velotone_widget_lyrics"
+              android:previewLayout="@layout/velotone_widget_lyrics_preview"
+              android:previewImage="@drawable/vt_preview_lyrics"
               android:resizeMode="horizontal|vertical"
               android:widgetCategory="home_screen"
               android:description="@string/app_name" />
@@ -6506,9 +6817,253 @@ jobs:
               android:targetCellWidth="4" android:targetCellHeight="1"
               android:updatePeriodMillis="0"
               android:initialLayout="@layout/velotone_widget_minimal"
+              android:previewLayout="@layout/velotone_widget_minimal_preview"
+              android:previewImage="@drawable/vt_preview_minimal"
               android:resizeMode="horizontal|vertical"
               android:widgetCategory="home_screen"
               android:description="@string/app_name" />
+          '''
+          # 2026-12-22 picker previews (owner report: the picker
+          # showed only the app icon + size for every VeloTone
+          # widget, unlike Poweramp). Each provider now carries
+          # previewLayout (Android 12+: a static sample of the
+          # real widget, sample song/lyrics text) and previewImage
+          # (vector sample for older pickers).
+          FILES["android/app/src/main/res/layout/velotone_widget_big_preview.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="horizontal" android:gravity="center_vertical" android:padding="14dp"
+              android:background="@drawable/vt_widget_bg">
+              <ImageView android:layout_width="104dp" android:layout_height="104dp"
+                  android:scaleType="centerCrop" android:contentDescription=""
+                  android:src="@drawable/vt_cover_disc" />
+              <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                  android:orientation="vertical" android:layout_marginStart="14dp">
+                  <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:maxLines="1" android:ellipsize="end" android:text="Song name"
+                      android:textColor="#E6EEFC" android:textSize="18sp" android:textStyle="bold" />
+                  <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:maxLines="1" android:ellipsize="end" android:text="Artist name"
+                      android:textColor="#8494AD" android:textSize="13sp" />
+                  <ProgressBar style="?android:attr/progressBarStyleHorizontal"
+                      android:layout_width="match_parent" android:layout_height="6dp" android:layout_marginTop="10dp"
+                      android:max="1000" android:progress="360" android:progressDrawable="@drawable/vt_progress" />
+                  <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:text="1:12 / 3:24" android:textColor="#8494AD" android:textSize="11sp" />
+                  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:orientation="horizontal" android:gravity="center">
+                          <ImageView android:layout_width="44dp" android:layout_height="44dp"
+                          android:padding="8dp" android:contentDescription="" android:src="@drawable/vt_ic_previous" />
+                          <ImageView android:layout_width="52dp" android:layout_height="52dp"
+                          android:padding="13dp" android:background="@drawable/vt_play_circle"
+                          android:contentDescription="" android:src="@drawable/vt_ic_play_dark" />
+                          <ImageView android:layout_width="44dp" android:layout_height="44dp"
+                          android:padding="8dp" android:contentDescription="" android:src="@drawable/vt_ic_next" />
+                  </LinearLayout>
+              </LinearLayout>
+          </LinearLayout>
+          '''
+          FILES["android/app/src/main/res/layout/velotone_widget_minimal_preview.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="horizontal" android:gravity="center_vertical"
+              android:paddingStart="10dp" android:paddingEnd="14dp" android:background="@drawable/vt_widget_pill">
+              <ImageView android:layout_width="50dp" android:layout_height="50dp"
+                          android:padding="12dp" android:background="@drawable/vt_play_circle"
+                          android:contentDescription="" android:src="@drawable/vt_ic_play_dark" />
+              <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                  android:orientation="vertical" android:layout_marginStart="12dp">
+                  <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:maxLines="1" android:ellipsize="end" android:text="Song name"
+                      android:textColor="#E6EEFC" android:textSize="16sp" android:textStyle="bold" />
+                  <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:maxLines="1" android:ellipsize="end" android:text="Artist name"
+                      android:textColor="#8494AD" android:textSize="12sp" />
+              </LinearLayout>
+              <ImageView android:layout_width="46dp" android:layout_height="46dp"
+                          android:padding="8dp" android:contentDescription="" android:src="@drawable/vt_ic_next" />
+          </LinearLayout>
+          '''
+          FILES["android/app/src/main/res/layout/velotone_widget_lyrics_preview.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="vertical" android:padding="14dp" android:background="@drawable/vt_widget_bg">
+              <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:orientation="horizontal" android:gravity="center_vertical">
+                  <ImageView android:layout_width="20dp" android:layout_height="20dp" android:contentDescription=""
+                      android:src="@drawable/vt_ic_note" />
+                  <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:layout_marginStart="8dp" android:text="Lyrics"
+                      android:textColor="#A78BFA" android:textSize="16sp" android:textStyle="bold" />
+              </LinearLayout>
+              <LinearLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1"
+                  android:orientation="vertical" android:gravity="center_vertical">
+                  <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:maxLines="1" android:ellipsize="end" android:text="the line before"
+                      android:textColor="#5D6C88" android:textSize="13sp" />
+                  <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:maxLines="2" android:ellipsize="end" android:text="the line being sung now"
+                      android:paddingTop="4dp" android:paddingBottom="4dp"
+                      android:textColor="#FFFFFF" android:textSize="18sp" android:textStyle="bold" />
+                  <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:maxLines="1" android:ellipsize="end" android:text="the next line"
+                      android:textColor="#8494AD" android:textSize="13sp" />
+              </LinearLayout>
+              <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:orientation="horizontal" android:gravity="center">
+                  <ImageView android:layout_width="44dp" android:layout_height="44dp"
+                      android:padding="8dp" android:contentDescription="" android:src="@drawable/vt_ic_previous" />
+                  <ImageView android:layout_width="50dp" android:layout_height="50dp"
+                      android:padding="12dp" android:background="@drawable/vt_play_circle"
+                      android:contentDescription="" android:src="@drawable/vt_ic_play_dark" />
+                  <ImageView android:layout_width="44dp" android:layout_height="44dp"
+                      android:padding="8dp" android:contentDescription="" android:src="@drawable/vt_ic_next" />
+              </LinearLayout>
+          </LinearLayout>
+          '''
+          FILES["android/app/src/main/res/layout/velotone_widget_favourites_preview.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="vertical" android:padding="14dp" android:background="@drawable/vt_widget_bg">
+              <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:orientation="horizontal" android:gravity="center_vertical" android:paddingBottom="6dp">
+                  <ImageView android:layout_width="20dp" android:layout_height="20dp" android:contentDescription=""
+                      android:src="@drawable/vt_ic_heart" />
+                  <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:layout_marginStart="8dp" android:text="Favourites"
+                      android:textColor="#F472B6" android:textSize="16sp" android:textStyle="bold" />
+              </LinearLayout>
+              <LinearLayout android:layout_width="match_parent" android:layout_height="0dp"
+                  android:layout_weight="1" android:orientation="horizontal" android:gravity="center_vertical">
+                  <ImageView android:layout_width="30dp" android:layout_height="30dp" android:contentDescription=""
+                      android:src="@drawable/vt_cover_disc" />
+                  <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                      android:orientation="vertical" android:layout_marginStart="10dp">
+                      <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text="Favourite song"
+                          android:textColor="#22D3EE" android:textSize="14sp" android:textStyle="bold" />
+                      <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text="Artist name"
+                          android:textColor="#8494AD" android:textSize="11sp" />
+                  </LinearLayout>
+                  <ImageView android:layout_width="26dp" android:layout_height="26dp"
+                      android:contentDescription="" android:src="@drawable/vt_ic_pause_cyan" />
+              </LinearLayout>
+              <LinearLayout android:layout_width="match_parent" android:layout_height="0dp"
+                  android:layout_weight="1" android:orientation="horizontal" android:gravity="center_vertical">
+                  <ImageView android:layout_width="30dp" android:layout_height="30dp" android:contentDescription=""
+                      android:src="@drawable/vt_cover_disc" />
+                  <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                      android:orientation="vertical" android:layout_marginStart="10dp">
+                      <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text="Another favourite"
+                          android:textColor="#E6EEFC" android:textSize="14sp" android:textStyle="bold" />
+                      <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text="Artist name"
+                          android:textColor="#8494AD" android:textSize="11sp" />
+                  </LinearLayout>
+                  <ImageView android:layout_width="26dp" android:layout_height="26dp"
+                      android:contentDescription="" android:src="@drawable/vt_ic_play_cyan" />
+              </LinearLayout>
+              <LinearLayout android:layout_width="match_parent" android:layout_height="0dp"
+                  android:layout_weight="1" android:orientation="horizontal" android:gravity="center_vertical">
+                  <ImageView android:layout_width="30dp" android:layout_height="30dp" android:contentDescription=""
+                      android:src="@drawable/vt_cover_disc" />
+                  <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                      android:orientation="vertical" android:layout_marginStart="10dp">
+                      <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text="One more song"
+                          android:textColor="#E6EEFC" android:textSize="14sp" android:textStyle="bold" />
+                      <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:maxLines="1" android:ellipsize="end" android:text="Artist name"
+                          android:textColor="#8494AD" android:textSize="11sp" />
+                  </LinearLayout>
+                  <ImageView android:layout_width="26dp" android:layout_height="26dp"
+                      android:contentDescription="" android:src="@drawable/vt_ic_play_cyan" />
+              </LinearLayout>
+          </LinearLayout>
+          '''
+          FILES["android/app/src/main/res/drawable/vt_preview_big.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="320dp" android:height="160dp"
+              android:viewportWidth="320" android:viewportHeight="160">
+              <path android:fillColor="#0D1524"
+                  android:pathData="M20,4h280a16,16 0,0 1,16 16v120a16,16 0,0 1,-16 16H20a16,16 0,0 1,-16 -16V20a16,16 0,0 1,16 -16z" />
+              <path android:fillColor="#3B82F6"
+                  android:pathData="M20,28h104v104H20z" />
+              <path android:fillColor="#0A0F1F"
+                  android:pathData="M72,80m-30,0a30,30 0,1 1,60 0a30,30 0,1 1,-60 0" />
+              <path android:fillColor="#E6EEFC"
+                  android:pathData="M140,34h130v12H140z" />
+              <path android:fillColor="#8494AD"
+                  android:pathData="M140,56h92v9H140zM140,84h150v5H140z" />
+              <path android:fillColor="#22D3EE"
+                  android:pathData="M140,84h54v5h-54zM215,118m-20,0a20,20 0,1 1,40 0a20,20 0,1 1,-40 0" />
+              <path android:fillColor="#04202B"
+                  android:pathData="M209,107l17,11l-17,11z" />
+              <path android:fillColor="#E6EEFC"
+                  android:pathData="M176,107l-14,11l14,11zM254,107l14,11l-14,11z" />
+          </vector>
+          '''
+          FILES["android/app/src/main/res/drawable/vt_preview_minimal.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="320dp" android:height="80dp"
+              android:viewportWidth="320" android:viewportHeight="80">
+              <path android:fillColor="#161E38"
+                  android:pathData="M40,4h240a36,36 0,0 1,0 72H40a36,36 0,0 1,0 -72z" />
+              <path android:fillColor="#22D3EE"
+                  android:pathData="M42,40m-21,0a21,21 0,1 1,42 0a21,21 0,1 1,-42 0" />
+              <path android:fillColor="#04202B"
+                  android:pathData="M36,29l17,11l-17,11z" />
+              <path android:fillColor="#E6EEFC"
+                  android:pathData="M80,24h130v11H80z" />
+              <path android:fillColor="#8494AD"
+                  android:pathData="M80,44h90v8H80z" />
+              <path android:fillColor="#E6EEFC"
+                  android:pathData="M272,29l15,11l-15,11z" />
+          </vector>
+          '''
+          FILES["android/app/src/main/res/drawable/vt_preview_lyrics.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="240dp" android:height="160dp"
+              android:viewportWidth="240" android:viewportHeight="160">
+              <path android:fillColor="#0D1524"
+                  android:pathData="M20,4h200a16,16 0,0 1,16 16v120a16,16 0,0 1,-16 16H20a16,16 0,0 1,-16 -16V20a16,16 0,0 1,16 -16z" />
+              <path android:fillColor="#A78BFA"
+                  android:pathData="M20,18h64v10H20z" />
+              <path android:fillColor="#5D6C88"
+                  android:pathData="M20,46h120v8H20z" />
+              <path android:fillColor="#FFFFFF"
+                  android:pathData="M20,62h180v13H20z" />
+              <path android:fillColor="#8494AD"
+                  android:pathData="M20,84h104v8H20z" />
+              <path android:fillColor="#22D3EE"
+                  android:pathData="M120,126m-18,0a18,18 0,1 1,36 0a18,18 0,1 1,-36 0" />
+              <path android:fillColor="#04202B"
+                  android:pathData="M114,116l15,10l-15,10z" />
+              <path android:fillColor="#E6EEFC"
+                  android:pathData="M84,116l-13,10l13,10zM156,116l13,10l-13,10z" />
+          </vector>
+          '''
+          FILES["android/app/src/main/res/drawable/vt_preview_favourites.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="240dp" android:height="240dp"
+              android:viewportWidth="240" android:viewportHeight="240">
+              <path android:fillColor="#0D1524"
+                  android:pathData="M20,4h200a16,16 0,0 1,16 16v200a16,16 0,0 1,-16 16H20a16,16 0,0 1,-16 -16V20a16,16 0,0 1,16 -16z" />
+              <path android:fillColor="#F472B6"
+                  android:pathData="M20,18h92v11H20z" />
+              <path android:fillColor="#3B82F6"
+                  android:pathData="M20,52h36v36H20zM20,112h36v36H20zM20,172h36v36H20z" />
+              <path android:fillColor="#22D3EE"
+                  android:pathData="M68,58h110v10H68z" />
+              <path android:fillColor="#E6EEFC"
+                  android:pathData="M68,118h110v10H68zM68,178h110v10H68z" />
+              <path android:fillColor="#8494AD"
+                  android:pathData="M68,74h76v7H68zM68,134h76v7H68zM68,194h76v7H68z" />
+              <path android:fillColor="#22D3EE"
+                  android:pathData="M202,58l13,12l-13,12zM202,118l13,12l-13,12zM202,178l13,12l-13,12z" />
+          </vector>
           '''
           FILES["android/app/src/main/res/drawable/vt_cover_disc.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
           <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
