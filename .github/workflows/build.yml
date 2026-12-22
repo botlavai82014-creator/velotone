@@ -1191,6 +1191,7 @@ jobs:
           import android.net.Uri;
           import android.os.Process;
           import android.os.Build;
+          import android.os.PowerManager;
           import android.util.Log;
           import android.view.KeyEvent;
           import java.io.File;
