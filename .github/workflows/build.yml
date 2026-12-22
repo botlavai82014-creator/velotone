@@ -67,6 +67,7 @@ jobs:
           import android.content.Intent;
           import android.database.Cursor;
           import android.net.Uri;
+          import android.os.PowerManager;
           import android.os.Process;
           import android.os.ParcelFileDescriptor;
           import android.provider.DocumentsContract;
@@ -1140,7 +1141,7 @@ jobs:
         # continuously mirrors queue/position/shuffle/repeat/EQ/
         # bass/volume to PlaybackEngine, and on task removal /
         # activity destruction the engine continues the song with
-        # a native MediaPlayer in the same foreground service,
+        # the native DSP player in the same foreground service,
         # re-posting the same notification id in place (it never
         # disappears) and applying shade commands natively at once.
         # Reopening adopts the engine without interrupting the
@@ -1176,12 +1177,13 @@ jobs:
           import android.media.AudioDeviceCallback;
           import android.media.AudioDeviceInfo;
           import android.media.AudioFocusRequest;
+          import android.media.AudioFormat;
           import android.media.AudioManager;
+          import android.media.AudioTrack;
+          import android.media.MediaCodec;
+          import android.media.MediaExtractor;
           import android.media.MediaMetadata;
           import android.media.MediaMetadataRetriever;
-          import android.media.MediaPlayer;
-          import android.media.PlaybackParams;
-          import android.media.audiofx.Equalizer;
           import android.media.MediaDescription;
           import android.media.browse.MediaBrowser;
           import android.media.session.MediaSession;
@@ -1222,7 +1224,7 @@ jobs:
            *     file references, index, position, shuffle/repeat, EQ, bass,
            *     volume) through PlaybackPlugin.
            *   - When the task is removed or the activity is destroyed and a
-           *     mirror exists, ensureTakeover() starts a native MediaPlayer
+           *     mirror exists, ensureTakeover() starts the native DSP player
            *     at the extrapolated position, in the SAME foreground service
            *     and re-posting the SAME notification id in place, so the
            *     notification never disappears and its controls keep working
@@ -1299,7 +1301,7 @@ jobs:
               // crossfade seconds between songs (0 = off).
               private static double speed = 1.0;
               private static double crossfadeSec = 0;
-              private static MediaPlayer nextPlayer = null;
+              private static DspPlayer nextPlayer = null;
               private static boolean nextPrepared = false;
               private static int crossfadeNextIndex = -1;
               private static boolean crossfading = false;
@@ -1311,58 +1313,16 @@ jobs:
               // Live engine state (after takeover).
               private static boolean active = false;
               private static Context appContext = null;
-              private static MediaPlayer player = null;
+              private static DspPlayer player = null;
               private static boolean prepared = false;
               private static boolean wantPlay = false;
               private static double pendingSeekSec = -1;
               private static MediaSession session = null;
-              private static Equalizer equalizer = null;
-              // V24 audio-quality rework (owner report 2026-12-13:
-              // quality below Poweramp, EQ adds a repetitive extra
-              // sound at strong settings, bass boost dead/weak):
-              // - ONE stable audio session for the engine's whole
-              //   life. Every MediaPlayer is put on it before
-              //   prepare, so the Equalizer is created
-              //   once and survive track changes instead of being
-              //   torn down and recreated per song.
-              // - Last-applied caches make applyEffectsLocked()
-              //   idempotent: a slider drag (or a mirror update)
-              //   that changes nothing touches no hardware. Before
-              //   v24 every tick re-set every band and re-enabled
-              //   both effects, twice per tick (settings command +
-              //   mirror), which glitched audibly on Samsung.
-              // - EQ and bass fail independently; one throwing
-              //   never releases the other (the old shared catch
-              //   released BOTH, so one bad call killed bass).
-              private static int audioSessionId = -1;
-              private static short[] appliedBandLevels = null;
-              private static boolean appliedEqEnabled = false;
-              private static boolean eqFailed = false;
-              // 2026-12-22 bass/slider repair state:
-              // - effectsSessionId: the session the live effect
-              //   objects were actually created on.
-              // - effectsBoundLive: the effects were created (or
-              //   recreated) while a real audio track was playing
-              //   on that session. Effects created on an EMPTY
-              //   generated session can silently never insert
-              //   into the track chain on Samsung — the volume
-              //   compensation (MediaPlayer.setVolume, always
-              //   works) applied while bass/EQ did nothing, which
-              //   is exactly the owner's "bass only lowers the
-              //   volume" report. Such effects are recreated
-              //   once, after playback is live.
-              // - target*/applied* pairs drive the parameter ramp
-              //   (effectRampTick): slider drags move targets,
-              //   hardware values glide in small steps instead of
-              //   jumping per tick (the repeated extra sounds).
-              private static int effectsSessionId = -1;
-              private static boolean effectsBoundLive = false;
-              private static short[] targetBandLevels = null;
-              private static float targetVolumeValue = -1f;
-              private static float appliedVolumeValue = -1f;
-              private static double appliedSpeedValue = -1;
-              private static final android.os.Handler effectsHandler =
-                      new android.os.Handler(android.os.Looper.getMainLooper());
+              // Own DSP state (2026-12-22): EQ/bass/speed live in
+              // the DspPlayer chain (see the DSP section below);
+              // there is no system audiofx effect, no shared effect
+              // session and no parameter-ramp handler anymore —
+              // every parameter glides per sample inside the DSP.
               private static Bitmap coverBitmap = null;
               private static String coverForRef = "";
               // Cover-art sequence guard (2026-12-12 stale-cover +
@@ -1538,7 +1498,7 @@ jobs:
                           // (library seconds are 0 until backfill,
                           // which the native path never does), so
                           // replacing the queue wholesale erased
-                          // the MediaPlayer-known duration, the
+                          // the player-known duration, the
                           // session metadata lost its duration, and
                           // the Samsung panel seek line went
                           // empty/gone after Recents removal.
@@ -1617,7 +1577,7 @@ jobs:
                               } else {
                                   // Queue/cover/settings update only:
                                   // never disturb playback state.
-                                  applyEffectsLocked();
+                                  applyDspSettingsLocked();
                                   applyVolumeLocked();
                                   if (current != null) loadCoverLocked(current);
                                   updateSessionLocked();
@@ -2309,7 +2269,6 @@ jobs:
                           persistHandler.removeCallbacks(persistTick);
                           cancelCrossfadeLocked();
                           releasePlayerLocked();
-                          releaseEffectsLocked();
                           releaseSessionLocked();
                           unregisterNoisyReceiverLocked();
                           abandonFocusLocked();
@@ -2710,7 +2669,7 @@ jobs:
                               if (options.has("speed")) speed = clampSpeed(options.optDouble("speed", speed));
                               double oldCrossfadeSec = crossfadeSec;
                               if (options.has("crossfadeSec")) crossfadeSec = Math.max(0, Math.min(12, options.optDouble("crossfadeSec", crossfadeSec)));
-                              applyEffectsLocked();
+                              applyDspSettingsLocked();
                               applyVolumeLocked();
                               applySpeedLocked();
                               // Only when it changed: this command
@@ -2753,33 +2712,31 @@ jobs:
                           out.put("shuffle", shuffle);
                           out.put("repeat", repeat);
                           out.put("dismissed", notificationDismissed);
-                          // V25 audio diagnostics: the REAL effect state,
-                          // read back from the framework, so a bass
-                          // report can be checked on the phone itself.
+                          // Audio diagnostics: the REAL own-DSP
+                          // state, so a bass report can be checked
+                          // on the phone itself. Bass/EQ run inside
+                          // DspPlayer (no system effect), so "on"
+                          // means the DSP player is live and the
+                          // setting is non-flat.
                           out.put("bassLevel", bassLevel);
-                          // Bass now runs through the single
-                          // Equalizer shelf (2026-12-22 IEM
-                          // repair): bassStrength reports the
-                          // shelf gain in millibels, bassEnabled
-                          // is shelf wanted + Equalizer live.
                           out.put("bassStrength",
                                   (int) Math.round(bassShelfDb() * 100));
                           out.put("bassStrengthSupported", true);
-                          boolean bassOn = false;
-                          try { bassOn = bassLevel > 0.5
-                                  && equalizer != null
-                                  && equalizer.getEnabled(); }
-                          catch (Exception ignored) {}
-                          out.put("bassEnabled", bassOn);
-                          boolean eqOn = false;
-                          try { eqOn = equalizer != null && equalizer.getEnabled(); }
-                          catch (Exception ignored) {}
-                          out.put("eqEnabled", eqOn);
-                          out.put("audioSessionId", audioSessionId);
+                          boolean dspLive = player != null && prepared;
+                          out.put("bassEnabled",
+                                  bassLevel > 0.5 && dspLive);
+                          boolean eqWanted = false;
+                          for (double gain : eqGains) {
+                              if (Math.abs(gain) > 0.01) eqWanted = true;
+                          }
+                          out.put("eqEnabled", eqWanted && dspLive);
                           int playerSession = -1;
                           try {
-                              if (player != null) playerSession = player.getAudioSessionId();
+                              if (player != null) {
+                                  playerSession = player.getAudioSessionId();
+                              }
                           } catch (Exception ignored) {}
+                          out.put("audioSessionId", playerSession);
                           out.put("playerSessionId", playerSession);
                           out.put("speed", speed);
                           out.put("taskRemoved", taskRemoved);
@@ -2863,33 +2820,12 @@ jobs:
                   releasePlayerLocked();
                   loadCoverLocked(track);
                   try {
-                      player = new MediaPlayer();
-                      // Android's built-in playback wake lock:
-                      // CPU stays awake while playing with the
-                      // screen off (WAKE_LOCK is declared).
-                      try {
-                          player.setWakeMode(appContext,
-                                  android.os.PowerManager.PARTIAL_WAKE_LOCK);
-                      } catch (Exception ignored) {}
-                      player.setAudioAttributes(new AudioAttributes.Builder()
-                              .setUsage(AudioAttributes.USAGE_MEDIA)
-                              .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                              .build());
-                      // V24: every player joins the engine's ONE
-                      // stable audio session before prepare, so the
-                      // Equalizer created once on that
-                      // session apply to every song with no
-                      // teardown/recreate between tracks. A failed
-                      // effect gets one fresh retry per song.
-                      eqFailed = false;
-                          appliedSpeedValue = -1;
-                      appliedVolumeValue = -1f;
-                      int sessionId = stableSessionIdLocked();
-                      if (sessionId > 0) {
-                          try {
-                              player.setAudioSessionId(sessionId);
-                          } catch (Exception ignored) {}
-                      }
+                      player = new DspPlayer(appContext);
+                      // Own DSP player (2026-12-22): decode + EQ +
+                      // deep-bass shelf + limiter + makeup inside
+                      // DspPlayer; wake lock and audio attributes
+                      // are handled there. No system effect, no
+                      // shared session to bind.
                       if (track.ref.startsWith("content://")) {
                           player.setDataSource(appContext, Uri.parse(track.ref));
                       } else if (track.ref.startsWith("file://")) {
@@ -2898,9 +2834,9 @@ jobs:
                       } else {
                           player.setDataSource(track.ref);
                       }
-                      player.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                      player.setOnPreparedListener(new DspPlayer.OnPreparedListener() {
                           @Override
-                          public void onPrepared(MediaPlayer mp) {
+                          public void onPrepared(DspPlayer mp) {
                               synchronized (LOCK) {
                                   try {
                                       prepared = true;
@@ -2914,19 +2850,13 @@ jobs:
                                           mp.seekTo((int) (pendingSeekSec * 1000));
                                       }
                                       pendingSeekSec = -1;
-                                      applyEffectsLocked();
+                                      applyDspSettingsLocked();
                                       applyVolumeLocked();
                                       applySpeedLocked();
                                       if (wantPlay) {
                                           requestFocusLocked();
                                           mp.start();
-                                          // V25 bass repair: re-assert effects
-                                          // AFTER start. Some Samsung builds
-                                          // silently disable session effects
-                                          // when the audio track is created;
-                                          // the v24 idempotent cache then
-                                          // believed them on forever.
-                                          applyEffectsLocked(true);
+                                          applyDspSettingsLocked();
                                           scheduleCrossfadeCheckLocked();
                                           persistHandler.removeCallbacks(persistTick);
                                           persistHandler.postDelayed(persistTick, 5000);
@@ -2940,9 +2870,9 @@ jobs:
                               }
                           }
                       });
-                      player.setOnSeekCompleteListener(new MediaPlayer.OnSeekCompleteListener() {
+                      player.setOnSeekCompleteListener(new DspPlayer.OnSeekCompleteListener() {
                           @Override
-                          public void onSeekComplete(MediaPlayer mp) {
+                          public void onSeekComplete(DspPlayer mp) {
                               synchronized (LOCK) {
                                   // Panel seek drag finished: push
                                   // the true position/duration at
@@ -2953,9 +2883,9 @@ jobs:
                               }
                           }
                       });
-                      player.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                      player.setOnCompletionListener(new DspPlayer.OnCompletionListener() {
                           @Override
-                          public void onCompletion(MediaPlayer mp) {
+                          public void onCompletion(DspPlayer mp) {
                               synchronized (LOCK) {
                                   try {
                                       if (crossfading && mp == player) {
@@ -2978,9 +2908,9 @@ jobs:
                               }
                           }
                       });
-                      player.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                      player.setOnErrorListener(new DspPlayer.OnErrorListener() {
                           @Override
-                          public boolean onError(MediaPlayer mp, int what, int extra) {
+                          public boolean onError(DspPlayer mp, int what, int extra) {
                               synchronized (LOCK) {
                                   Log.w(TAG, "player error what=" + what + " extra=" + extra);
                                   consecutiveErrors++;
@@ -3021,7 +2951,7 @@ jobs:
                           requestFocusLocked();
                           player.start();
                           applySpeedLocked();
-                          applyEffectsLocked(true);
+                          applyDspSettingsLocked();
                           scheduleCrossfadeCheckLocked();
                       } catch (Exception ex) {
                           Log.w(TAG, "play failed", ex);
@@ -3119,12 +3049,9 @@ jobs:
               }
 
               private static void releasePlayerLocked() {
-                  // V24: effects are NOT released here. They live on
-                  // the engine's stable audio session and survive
-                  // track changes/handback; only an explicit full
-                  // stop (stopAndClear) releases them. Recreating
-                  // them per song was part of the quality/glitch
-                  // problem.
+                  // The DSP chain lives inside the player itself, so
+                  // releasing the player releases everything; the
+                  // settings snapshot survives for the next track.
                   if (player != null) {
                       try {
                           player.reset();
@@ -3137,407 +3064,1271 @@ jobs:
                   prepared = false;
               }
 
-              // ---- effects (EQ + bass on the stable session) ---------------------
-              // V24 engineering, Poweramp-style gain staging with
-              // Android's own audiofx (native-systems rule):
-              // - Effects live on ONE stable session, created once,
-              //   updated only when a value actually changes.
-              // - UI band gains are interpolated in log-frequency
-              //   onto the device bands (smooth response, no step
-              //   jumps between neighbouring bands).
-              // - A partial preamp compensation (applyVolumeLocked)
-              //   buys headroom so strong EQ/bass never clips into
-              //   the repetitive thump the owner heard; only a
-              //   fraction is offset, so loudness does not drop.
-              // - Bass runs through this ONE Equalizer only
-              //   (2026-12-22 IEM repair): a low-band shelf
-              //   added to the device bands. Android's separate
-              //   BassBoost effect object was REMOVED entirely
-              //   — stacking two audiofx effects made Samsung's
-              //   limiter duck the whole song ~40-45% at bass
-              //   10-20% while the boost itself stayed barely
-              //   audible on the owner's IEMs. One effect, a
-              //   stronger front-loaded shelf curve, and zero
-              //   bass volume compensation fix all three.
-              //   MODIFY_AUDIO_SETTINGS is declared in the
-              //   manifest (missing before v24 — audiofx control
-              //   requires it, a prime suspect for dead bass).
+              // ---- own DSP playback (2026-12-22, owner order) -------------------
+              // The owner approved replacing Android's system audio
+              // effects with VeloTone's OWN in-player DSP, the way
+              // Poweramp-class players do it (original implementation,
+              // no copied code). Device history that forced this:
+              // system BassBoost + Equalizer stacked ducked the whole
+              // song ~40-45% at bass 10-20% on his Samsung; the single
+              // system Equalizer shelf then spread boost up to 700 Hz,
+              // so the timbre changed instead of the bass growing, and
+              // strong settings distorted. System effects give no
+              // control over shelf shape, headroom or limiting, so
+              // playback itself moved in-house:
+              //
+              //   file -> MediaExtractor/MediaCodec decode (Android's
+              //   decoders only; no audiofx effect anywhere)
+              //        -> WSOLA time-stretch (speed 0.5-2, pitch kept)
+              //        -> 5 biquad EQ bands (60/230/910/3600/14000)
+              //        -> deep-bass low shelf (100 Hz corner: full
+              //           weight in the deep bass his IEMs reproduce,
+              //           ~+0.3 dB at 300 Hz and ~+0.1 dB at 500 Hz
+              //           even at 100%, so vocals/mids keep their
+              //           exact timbre and level)
+              //        -> lookahead limiter (5 ms) + makeup gain
+              //        -> volume (per-sample smoothed) -> AudioTrack
+              //
+              // Everything is float end to end, so there is real
+              // headroom: bass/EQ boosts cannot clip in fixed point.
+              // There is NO static volume compensation at any bass or
+              // EQ setting — raising bass never turns the music down.
+              // The limiter only trims true peaks above the ceiling
+              // (-0.5 dBFS after makeup), and makeup gain (up to
+              // +1.2 dB, scaled with the boost) restores the loudness
+              // those peak trims would otherwise cost. Flat settings
+              // are transparent: 0 dB biquads are identity, makeup is
+              // 0 and the ceiling sits at 0 dBFS.
+              //
+              // Slider drags stay clean: settings are published as a
+              // snapshot (applyDspSettingsLocked) and every parameter
+              // (biquad coefficients, makeup, volume) glides toward
+              // its target per sample inside the DSP — no hardware
+              // parameter jumps, no zipper noise, no extra sounds.
+              //
+              // DspPlayer deliberately mirrors the small MediaPlayer
+              // surface the engine already used (prepareAsync, start,
+              // pause, seekTo, position/duration, completion/error
+              // listeners, crossfade second player), so queue, panel,
+              // widgets, notification, focus and lifecycle behaviour
+              // above it are unchanged. Lyrics are untouched.
 
-              /** The engine's one audio session, generated once. */
-              private static int stableSessionIdLocked() {
-                  if (audioSessionId <= 0 && appContext != null) {
-                      try {
-                          AudioManager manager = (AudioManager)
-                                  appContext.getSystemService(
-                                          Context.AUDIO_SERVICE);
-                          if (manager != null) {
-                              audioSessionId = manager.generateAudioSessionId();
-                          }
-                      } catch (Exception ignored) {}
-                  }
-                  return audioSessionId;
+              /** Settings snapshot read by every DspPlayer per block. */
+              private static volatile double[] dspEqGains = new double[5];
+              private static volatile double dspBassLevel = 0;
+              private static volatile double dspSpeed = 1.0;
+
+              /** Publishes EQ/bass/speed to the DSP players. Cheap and
+               *  idempotent: slider ticks only swap the snapshot; the
+               *  players glide to it per sample. */
+              private static void applyDspSettingsLocked() {
+                  dspEqGains = eqGains.clone();
+                  dspBassLevel = bassLevel;
+                  dspSpeed = speed;
               }
 
-              /** UI gain (dB) at a device band centre, log-frequency
-               *  interpolated between the five UI bands. */
-              private static double interpolatedGainDb(int centerHz) {
-                  if (centerHz <= EQ_FREQS_HZ[0]) {
-                      return clampDb(eqGains[0]);
-                  }
-                  int last = EQ_FREQS_HZ.length - 1;
-                  if (centerHz >= EQ_FREQS_HZ[last]) {
-                      return clampDb(eqGains[last]);
-                  }
-                  for (int i = 0; i < last; i++) {
-                      if (centerHz <= EQ_FREQS_HZ[i + 1]) {
-                          double t = (Math.log(centerHz)
-                                  - Math.log(EQ_FREQS_HZ[i]))
-                                  / (Math.log(EQ_FREQS_HZ[i + 1])
-                                  - Math.log(EQ_FREQS_HZ[i]));
-                          return clampDb(eqGains[i]
-                                  + t * (eqGains[i + 1] - eqGains[i]));
-                      }
-                  }
-                  return 0;
+              /** Speed is part of the same snapshot (WSOLA in the
+               *  player, pitch preserved); kept as its own entry
+               *  point because transport paths call it on play. */
+              private static void applySpeedLocked() {
+                  dspSpeed = speed;
               }
 
               private static double clampDb(double db) {
                   return Math.max(-9, Math.min(9, db));
               }
 
-              /** Bass slider 0..100 as the Equalizer low-shelf
-               *  gain in dB. Front-loaded curve (exponent 0.6),
-               *  identical to player.ts: 0% = 0 dB,
-               *  20% = +4.0 dB (clearly audible on IEMs; the old
-               *  stacked shelf gave only ~+2.3 dB there),
-               *  50% = +6.9 dB, 100% = +10.5 dB. The moderate
-               *  ceiling plus the +12 dB combined-band cap keep
-               *  it clean: with zero bass compensation, a hotter
-               *  shelf would clip / trip Samsung's limiter and
-               *  distort or duck the song. */
+              /** Bass slider 0..100 as the deep-shelf gain in dB.
+               *  Front-loaded curve (exponent 0.6), identical to
+               *  player.ts: 0% = 0 dB, 20% = +4.0 dB, 50% = +6.9 dB,
+               *  100% = +10.5 dB at the deep end (30-60 Hz). The
+               *  100 Hz corner keeps that strength out of the mids:
+               *  at 100% the shelf adds ~+9.5 dB at 50 Hz, ~+5.3 dB
+               *  at 100 Hz, ~+1.0 dB at 200 Hz, ~+0.3 dB at 300 Hz
+               *  and ~+0.1 dB at 500 Hz, so only the bass grows. */
+              private static double bassShelfDbFor(double level) {
+                  double clamped = Math.max(0, Math.min(100, level));
+                  return Math.pow(clamped / 100.0, 0.6) * 10.5;
+              }
+
               private static double bassShelfDb() {
-                  double level = Math.max(0, Math.min(100, bassLevel));
-                  return Math.pow(level / 100.0, 0.6) * 10.5;
+                  return bassShelfDbFor(bassLevel);
               }
 
-              /** Partial preamp compensation in dB (always <= 0).
-               *  The BASS shelf contributes exactly ZERO
-               *  (2026-12-22 IEM repair, owner's explicit
-               *  condition: raising bass must not lower the
-               *  music's volume) — bass alone leaves the player
-               *  volume untouched at 0/20/50/100. Only EQ boosts
-               *  are partially offset, 40% of the strongest EQ
-               *  band capped at -3.5 dB, exactly as before so EQ
-               *  behaviour is unchanged. Mirrors player.ts. */
-              private static double compensationDb() {
-                  double maxBoost = 0;
-                  for (double gain : eqGains) {
-                      maxBoost = Math.max(maxBoost, clampDb(gain));
+              /** Makeup gain in dB for a boost amount: 18% of the
+               *  strongest boost (bass shelf or EQ band), capped at
+               *  +1.2 dB. It replaces the old volume compensation
+               *  with the opposite sign — instead of turning the
+               *  music down for headroom, the limiter holds peaks
+               *  and makeup gives the loudness back, so bass up
+               *  never means volume down. Flat = 0 dB. */
+              private static double makeupDbFor(double[] gains,
+                      double bassLvl) {
+                  double boost = bassShelfDbFor(bassLvl);
+                  for (double gain : gains) {
+                      boost = Math.max(boost, clampDb(gain));
                   }
-                  double offset = 0.4 * maxBoost;
-                  return offset <= 0 ? 0 : -Math.min(offset, 3.5);
+                  return Math.min(1.2, 0.18 * boost);
               }
 
-              private static void applyEffectsLocked() {
-                  applyEffectsLocked(false);
-              }
+              /** One RBJ biquad, stereo state, coefficients gliding
+               *  toward their target per frame (drag-clean). */
+              private static final class Biquad {
+                  double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
+                  double tb0 = 1, tb1 = 0, tb2 = 0, ta1 = 0, ta2 = 0;
+                  double x1l, x2l, y1l, y2l, x1r, x2r, y1r, y2r;
+                  double glideK = 0.001;
 
-              // Bass architecture (2026-12-22 IEM repair): ONE
-              // effect object — the Equalizer — carries both the
-              // EQ bands and the bass low-shelf. The separate
-              // Android BassBoost object is gone (see the
-              // effects header): two stacked audiofx effects
-              // made Samsung duck the whole song. The real
-              // getEnabled() is still read back on every apply
-              // and re-asserted, control-status changes
-              // re-apply, and every track start force-reapplies
-              // after mp.start() (v25 lessons, kept).
-              // Diagnostics: every apply logs the real state
-              // (logcat tag VeloTonePlayback) and getStateJson
-              // exposes it to Settings.
-              private static void applyEffectsLocked(boolean force) {
-                  // 2026-12-22 bass root-cause repair. The effects
-                  // used to be created on the generated session,
-                  // often BEFORE any audio track existed on it
-                  // (settings apply / onPrepared), and v25 only
-                  // re-asserted setEnabled() on those same objects.
-                  // On Samsung an effect created on an empty
-                  // session can silently never insert into the
-                  // track chain: getEnabled() reads true, the
-                  // volume compensation applies, and bass/EQ do
-                  // nothing — the owner's exact report. Now the
-                  // PLAYER's real session is the source of truth,
-                  // and effects that were created before a live
-                  // track (or on a different session) are released
-                  // and recreated once playback is live, so they
-                  // bind to the real track.
-                  int playerSession = -1;
-                  try {
-                      if (player != null && prepared) {
-                          playerSession = player.getAudioSessionId();
+                  void setSampleRate(double fs) {
+                      // ~30 ms coefficient glide: a slider drag is
+                      // one smooth sweep, never a staircase.
+                      glideK = 1 - Math.exp(-1.0 / (0.03 * fs));
+                  }
+
+                  void snap() {
+                      b0 = tb0; b1 = tb1; b2 = tb2; a1 = ta1; a2 = ta2;
+                  }
+
+                  void resetState() {
+                      x1l = x2l = y1l = y2l = 0;
+                      x1r = x2r = y1r = y2r = 0;
+                  }
+
+                  private void setTarget(double nb0, double nb1,
+                          double nb2, double na0, double na1, double na2) {
+                      tb0 = nb0 / na0; tb1 = nb1 / na0; tb2 = nb2 / na0;
+                      ta1 = na1 / na0; ta2 = na2 / na0;
+                  }
+
+                  void setLowShelf(double fs, double freq, double gainDb,
+                          double slope) {
+                      double a = Math.pow(10, gainDb / 40);
+                      double w = 2 * Math.PI * freq / fs;
+                      double alpha = Math.sin(w) / 2 * Math.sqrt(
+                              (a + 1 / a) * (1 / slope - 1) + 2);
+                      double cos = Math.cos(w);
+                      double sq = Math.sqrt(a);
+                      setTarget(
+                              a * ((a + 1) - (a - 1) * cos + 2 * sq * alpha),
+                              2 * a * ((a - 1) - (a + 1) * cos),
+                              a * ((a + 1) - (a - 1) * cos - 2 * sq * alpha),
+                              (a + 1) + (a - 1) * cos + 2 * sq * alpha,
+                              -2 * ((a - 1) + (a + 1) * cos),
+                              (a + 1) + (a - 1) * cos - 2 * sq * alpha);
+                  }
+
+                  void setHighShelf(double fs, double freq, double gainDb,
+                          double slope) {
+                      double a = Math.pow(10, gainDb / 40);
+                      double w = 2 * Math.PI * freq / fs;
+                      double alpha = Math.sin(w) / 2 * Math.sqrt(
+                              (a + 1 / a) * (1 / slope - 1) + 2);
+                      double cos = Math.cos(w);
+                      double sq = Math.sqrt(a);
+                      setTarget(
+                              a * ((a + 1) + (a - 1) * cos + 2 * sq * alpha),
+                              -2 * a * ((a - 1) + (a + 1) * cos),
+                              a * ((a + 1) + (a - 1) * cos - 2 * sq * alpha),
+                              (a + 1) - (a - 1) * cos + 2 * sq * alpha,
+                              2 * ((a - 1) - (a + 1) * cos),
+                              (a + 1) - (a - 1) * cos - 2 * sq * alpha);
+                  }
+
+                  void setPeaking(double fs, double freq, double gainDb,
+                          double q) {
+                      double a = Math.pow(10, gainDb / 40);
+                      double w = 2 * Math.PI * freq / fs;
+                      double alpha = Math.sin(w) / (2 * q);
+                      double cos = Math.cos(w);
+                      setTarget(1 + alpha * a, -2 * cos, 1 - alpha * a,
+                              1 + alpha / a, -2 * cos, 1 - alpha / a);
+                  }
+
+                  /** Processes interleaved stereo frames in place. */
+                  void process(float[] buf, int frames) {
+                      for (int i = 0; i < frames; i++) {
+                          b0 += (tb0 - b0) * glideK;
+                          b1 += (tb1 - b1) * glideK;
+                          b2 += (tb2 - b2) * glideK;
+                          a1 += (ta1 - a1) * glideK;
+                          a2 += (ta2 - a2) * glideK;
+                          double xl = buf[i * 2];
+                          double yl = b0 * xl + b1 * x1l + b2 * x2l
+                                  - a1 * y1l - a2 * y2l;
+                          x2l = x1l; x1l = xl; y2l = y1l; y1l = yl;
+                          buf[i * 2] = (float) yl;
+                          double xr = buf[i * 2 + 1];
+                          double yr = b0 * xr + b1 * x1r + b2 * x2r
+                                  - a1 * y1r - a2 * y2r;
+                          x2r = x1r; x1r = xr; y2r = y1r; y1r = yr;
+                          buf[i * 2 + 1] = (float) yr;
                       }
-                  } catch (Exception ignored) {}
-                  int sessionId = playerSession > 0
-                          ? playerSession : stableSessionIdLocked();
-                  if (sessionId <= 0) return;
-                  boolean liveTrack = player != null && prepared
-                          && isPlayerPlayingLocked();
-                  if (equalizer != null
-                          && (effectsSessionId != sessionId
-                                  || (!effectsBoundLive && liveTrack))) {
-                      Log.i(TAG, "effects recreate: boundSession="
-                              + effectsSessionId + " session=" + sessionId
-                              + " boundLive=" + effectsBoundLive);
-                      try { equalizer.release(); }
-                      catch (Exception ignored) {}
-                      equalizer = null;
-                      appliedBandLevels = null;
-                      targetBandLevels = null;
-                      appliedEqEnabled = false;
-                      effectsBoundLive = false;
-                      // A recreated effect must apply instantly,
-                      // not glide up from nothing.
-                      force = true;
                   }
-                  boolean bassWanted = bassLevel > 0.5;
-                  // The single Equalizer below carries EQ + the
-                  // bass shelf; there is no second effect.
-                  // EQ + bass shelf in the one Equalizer
-                  // (2026-12-22 IEM repair): shelf at FULL weight
-                  // through the deep bass and punch region
-                  // (<= 200 Hz — IEMs reproduce the deep end a
-                  // phone speaker cannot), tapering in log
-                  // frequency to zero at 700 Hz so the mids and
-                  // vocals keep their level and clarity.
-                  // Combined low band capped at +12 dB so strong
-                  // EQ + bass together still stay clean.
-                  boolean anyGain = false;
-                  for (double gain : eqGains) {
-                      if (Math.abs(gain) > 0.01) anyGain = true;
+              }
+
+              /**
+               * VeloTone's own player: decode -> WSOLA speed -> EQ ->
+               * deep-bass shelf -> lookahead limiter + makeup ->
+               * volume -> AudioTrack. One decode thread per player
+               * (the crossfade runs a second one). All transport
+               * methods are safe to call under the engine LOCK; the
+               * thread never holds its own lock while calling back.
+               */
+              private static final class DspPlayer {
+                  interface OnPreparedListener {
+                      void onPrepared(DspPlayer player);
                   }
-                  if ((anyGain || bassWanted) && !eqFailed) {
+                  interface OnCompletionListener {
+                      void onCompletion(DspPlayer player);
+                  }
+                  interface OnErrorListener {
+                      boolean onError(DspPlayer player, int what, int extra);
+                  }
+                  interface OnSeekCompleteListener {
+                      void onSeekComplete(DspPlayer player);
+                  }
+
+                  private final Context context;
+                  private OnPreparedListener preparedListener;
+                  private OnCompletionListener completionListener;
+                  private OnErrorListener errorListener;
+                  private OnSeekCompleteListener seekCompleteListener;
+
+                  private Uri dataUri = null;
+                  private String dataPath = null;
+
+                  private volatile boolean released = false;
+                  private volatile boolean preparedFlag = false;
+                  private volatile boolean playing = false;
+                  private volatile boolean completed = false;
+                  private volatile long seekRequestMs = -1;
+                  private volatile long durationMs = 0;
+                  private volatile float volumeTarget = 1f;
+                  private volatile AudioTrack track = null;
+                  private volatile int sampleRate = 44100;
+                  private Thread thread = null;
+                  private PowerManager.WakeLock wakeLock = null;
+                  private boolean volumeSnapped = false;
+                  private double volumeCurrent = 1.0;
+
+                  // Position mapping: segments of written audio,
+                  // {outStartFrame, srcStartSec, srcFramesPerOutFrame}.
+                  // The audible position is read from the AudioTrack
+                  // playback head through these, so lyrics/panel sync
+                  // stays true despite the output buffer and speed.
+                  private final java.util.ArrayDeque<double[]> segments =
+                          new java.util.ArrayDeque<double[]>();
+                  private long totalOutWritten = 0;
+                  private volatile double positionBaseSec = 0;
+
+                  DspPlayer(Context context) {
+                      this.context = context;
+                  }
+
+                  int getAudioSessionId() {
+                      AudioTrack t = track;
+                      if (t != null) {
+                          try { return t.getAudioSessionId(); }
+                          catch (Exception ignored) {}
+                      }
+                      return -1;
+                  }
+
+                  void setDataSource(Context ctx, Uri uri) {
+                      dataUri = uri;
+                      dataPath = null;
+                  }
+
+                  void setDataSource(String path) {
+                      dataPath = path;
+                      dataUri = null;
+                  }
+
+                  void setOnPreparedListener(OnPreparedListener l) {
+                      preparedListener = l;
+                  }
+
+                  void setOnCompletionListener(OnCompletionListener l) {
+                      completionListener = l;
+                  }
+
+                  void setOnErrorListener(OnErrorListener l) {
+                      errorListener = l;
+                  }
+
+                  void setOnSeekCompleteListener(OnSeekCompleteListener l) {
+                      seekCompleteListener = l;
+                  }
+
+                  void prepareAsync() {
+                      thread = new Thread(new Runnable() {
+                          @Override public void run() {
+                              decodeLoop();
+                          }
+                      }, "VeloToneDsp");
+                      thread.setPriority(Thread.MAX_PRIORITY - 1);
+                      thread.start();
+                  }
+
+                  void start() {
+                      if (released) return;
+                      if (completed) {
+                          // MediaPlayer semantics: start after the
+                          // end restarts from the beginning.
+                          seekTo(0);
+                      }
+                      playing = true;
+                      acquireWakeLock();
+                      AudioTrack t = track;
+                      if (t != null) {
+                          try { t.play(); } catch (Exception ignored) {}
+                      }
+                  }
+
+                  void pause() {
+                      playing = false;
+                      AudioTrack t = track;
+                      if (t != null) {
+                          try { t.pause(); } catch (Exception ignored) {}
+                      }
+                      releaseWakeLock();
+                  }
+
+                  boolean isPlaying() {
+                      return playing && preparedFlag && !completed
+                              && !released;
+                  }
+
+                  void seekTo(int ms) {
+                      if (released) return;
+                      seekRequestMs = Math.max(0, ms);
+                      positionBaseSec = seekRequestMs / 1000.0;
+                      completed = false;
+                      AudioTrack t = track;
+                      if (t != null) {
+                          // Silence the old position at once; the
+                          // decode thread flushes, seeks and resumes
+                          // if playing. No pre-seek audio leaks.
+                          try { t.pause(); } catch (Exception ignored) {}
+                          try { t.flush(); } catch (Exception ignored) {}
+                      }
+                  }
+
+                  int getDuration() {
+                      return (int) durationMs;
+                  }
+
+                  int getCurrentPosition() {
+                      long pending = seekRequestMs;
+                      if (pending >= 0) return (int) pending;
+                      AudioTrack t = track;
+                      if (t == null || !preparedFlag) {
+                          return (int) (positionBaseSec * 1000);
+                      }
+                      long head;
                       try {
-                          if (equalizer == null) {
-                              equalizer = new Equalizer(10, sessionId);
-                              appliedBandLevels = null;
-                              appliedEqEnabled = false;
-                              try {
-                                  equalizer.setControlStatusListener(
-                                          new android.media.audiofx.AudioEffect
-                                                  .OnControlStatusChangeListener() {
-                                              @Override
-                                              public void onControlStatusChange(
-                                                      android.media.audiofx.AudioEffect effect,
-                                                      boolean controlGranted) {
-                                                  synchronized (LOCK) {
-                                                      if (controlGranted) {
-                                                          applyEffectsLocked(true);
-                                                      }
-                                                  }
-                                              }
-                                          });
-                              } catch (Exception ignored) {}
-                          }
-                          short bands = equalizer.getNumberOfBands();
-                          short[] range = equalizer.getBandLevelRange();
-                          if (appliedBandLevels == null
-                                  || appliedBandLevels.length != bands) {
-                              appliedBandLevels = new short[bands];
-                              for (int i = 0; i < bands; i++) {
-                                  appliedBandLevels[i] = Short.MIN_VALUE;
-                              }
-                          }
-                          if (targetBandLevels == null
-                                  || targetBandLevels.length != bands) {
-                              targetBandLevels = new short[bands];
-                          }
-                          for (short band = 0; band < bands; band++) {
-                              int centerHz =
-                                      equalizer.getCenterFreq(band) / 1000;
-                              double gainDb = interpolatedGainDb(centerHz);
-                              if (bassWanted) {
-                                  double weight = centerHz <= 200 ? 1.0
-                                          : centerHz >= 700 ? 0.0
-                                          : 1.0 - (Math.log(centerHz)
-                                                  - Math.log(200))
-                                                  / (Math.log(700)
-                                                  - Math.log(200));
-                                  gainDb = Math.max(-9, Math.min(12,
-                                          gainDb + weight
-                                                  * bassShelfDb()));
-                              }
-                              short level = (short) Math.max(range[0],
-                                      Math.min(range[1],
-                                              Math.round(gainDb * 100)));
-                              targetBandLevels[band] = level;
-                              if (force
-                                      || appliedBandLevels[band]
-                                              == Short.MIN_VALUE) {
-                                  equalizer.setBandLevel(band, level);
-                                  appliedBandLevels[band] = level;
-                              } else if (level != appliedBandLevels[band]) {
-                                  // Dragging: glide in small steps
-                                  // via the ramp, never jump a
-                                  // whole band per slider tick.
-                                  scheduleEffectRampLocked();
-                              }
-                          }
-                          boolean eqActuallyEnabled = false;
-                          try {
-                              eqActuallyEnabled = equalizer.getEnabled();
-                          } catch (Exception ignored) {}
-                          if (force || !eqActuallyEnabled) {
-                              equalizer.setEnabled(true);
-                          }
-                          appliedEqEnabled = true;
+                          head = t.getPlaybackHeadPosition() & 0xffffffffL;
                       } catch (Exception ex) {
-                          Log.w(TAG, "equalizer unavailable", ex);
-                          eqFailed = true;
-                          if (equalizer != null) {
-                              try { equalizer.release(); }
+                          return (int) (positionBaseSec * 1000);
+                      }
+                      double sec = positionBaseSec;
+                      synchronized (segments) {
+                          double[] match = null;
+                          for (double[] seg : segments) {
+                              if (seg[0] <= head) match = seg;
+                              else break;
+                          }
+                          if (match != null) {
+                              sec = match[1] + (head - match[0])
+                                      * match[2] / sampleRate;
+                          }
+                      }
+                      if (durationMs > 0) {
+                          sec = Math.min(sec, durationMs / 1000.0);
+                      }
+                      return (int) (Math.max(0, sec) * 1000);
+                  }
+
+                  void setVolume(float left, float right) {
+                      float value = Math.max(0f,
+                              Math.min(1f, (left + right) / 2f));
+                      volumeTarget = value;
+                      if (!volumeSnapped) {
+                          // First value applies instantly (no fade-in
+                          // on load); later changes glide per sample.
+                          volumeCurrent = value;
+                          volumeSnapped = true;
+                      }
+                  }
+
+                  void reset() {
+                      release();
+                  }
+
+                  void release() {
+                      if (released) return;
+                      released = true;
+                      playing = false;
+                      AudioTrack t = track;
+                      if (t != null) {
+                          try { t.pause(); } catch (Exception ignored) {}
+                          try { t.flush(); } catch (Exception ignored) {}
+                          try { t.stop(); } catch (Exception ignored) {}
+                      }
+                      releaseWakeLock();
+                      // The decode thread owns codec/extractor/track
+                      // teardown; it exits within ~15 ms. Not joined:
+                      // release runs under the engine LOCK and the
+                      // thread may be waiting to call back into it.
+                  }
+
+                  private void acquireWakeLock() {
+                      try {
+                          if (wakeLock == null && context != null) {
+                              PowerManager pm = (PowerManager)
+                                      context.getSystemService(
+                                              Context.POWER_SERVICE);
+                              if (pm != null) {
+                                  wakeLock = pm.newWakeLock(
+                                          PowerManager.PARTIAL_WAKE_LOCK,
+                                          "VeloTone:DspPlayer");
+                                  wakeLock.setReferenceCounted(false);
+                              }
+                          }
+                          if (wakeLock != null && !wakeLock.isHeld()) {
+                              wakeLock.acquire();
+                          }
+                      } catch (Exception ignored) {}
+                  }
+
+                  private void releaseWakeLock() {
+                      try {
+                          if (wakeLock != null && wakeLock.isHeld()) {
+                              wakeLock.release();
+                          }
+                      } catch (Exception ignored) {}
+                  }
+
+                  // ---- decode thread ------------------------------------
+
+                  private MediaExtractor extractor = null;
+                  private MediaCodec codec = null;
+                  private boolean rawPcm = false;
+                  private int inputChannels = 2;
+                  private int pcmEncoding = AudioFormat.ENCODING_PCM_16BIT;
+                  private boolean inputEos = false;
+                  private boolean outputEos = false;
+                  private double discardUntilSec = -1;
+
+                  // DSP chain state (decode thread only).
+                  private final Biquad[] eqBands = new Biquad[5];
+                  private final Biquad bassShelf = new Biquad();
+                  private boolean dspReady = false;
+                  private float[] limiterDelay = null;
+                  private float[] limiterRequired = null;
+                  private int limiterIndex = 0;
+                  private double limiterGain = 1.0;
+                  private double makeupCurrentDb = 0;
+
+                  // WSOLA state (decode thread only).
+                  private static final int WSOLA_WINDOW = 1024;
+                  private static final int WSOLA_HOP = 256;
+                  private static final int WSOLA_TOLERANCE = 256;
+                  private float[] wsIn = new float[WSOLA_WINDOW * 4 * 2];
+                  private int wsInFrames = 0;
+                  private double wsAnalysisPos = 0;
+                  private double wsBaseSec = 0;
+                  private boolean wsStarted = false;
+                  private final float[] wsOla = new float[WSOLA_WINDOW * 2];
+                  private final float[] wsWeight = new float[WSOLA_WINDOW];
+                  private final float[] wsHann = new float[WSOLA_WINDOW];
+
+                  private void initDsp(int rate) {
+                      sampleRate = rate;
+                      for (int i = 0; i < eqBands.length; i++) {
+                          if (eqBands[i] == null) eqBands[i] = new Biquad();
+                          eqBands[i].setSampleRate(rate);
+                          eqBands[i].resetState();
+                      }
+                      bassShelf.setSampleRate(rate);
+                      bassShelf.resetState();
+                      int delayFrames = Math.max(64, rate / 200);
+                      limiterDelay = new float[delayFrames * 2];
+                      limiterRequired = new float[delayFrames];
+                      java.util.Arrays.fill(limiterRequired, 1f);
+                      limiterIndex = 0;
+                      limiterGain = 1.0;
+                      makeupCurrentDb = makeupDbFor(dspEqGains,
+                              dspBassLevel);
+                      updateDspTargets(true);
+                      for (int i = 0; i < WSOLA_WINDOW; i++) {
+                          wsHann[i] = (float) (0.5 - 0.5 * Math.cos(
+                                  2 * Math.PI * i / (WSOLA_WINDOW - 1)));
+                      }
+                      resetWsola();
+                      dspReady = true;
+                  }
+
+                  private void resetWsola() {
+                      wsInFrames = 0;
+                      wsAnalysisPos = 0;
+                      wsStarted = false;
+                      java.util.Arrays.fill(wsOla, 0f);
+                      java.util.Arrays.fill(wsWeight, 0f);
+                  }
+
+                  /** Recomputes biquad targets from the settings
+                   *  snapshot. Coefficients glide per frame in
+                   *  Biquad.process, so calling this per block is
+                   *  exactly what makes drags smooth. */
+                  private void updateDspTargets(boolean snap) {
+                      double[] gains = dspEqGains;
+                      double fs = sampleRate;
+                      for (int i = 0; i < eqBands.length; i++) {
+                          double gain = clampDb(i < gains.length
+                                  ? gains[i] : 0);
+                          if (i == 0) {
+                              eqBands[i].setLowShelf(fs, EQ_FREQS_HZ[i],
+                                      gain, 0.9);
+                          } else if (i == eqBands.length - 1) {
+                              eqBands[i].setHighShelf(fs, EQ_FREQS_HZ[i],
+                                      gain, 0.9);
+                          } else {
+                              eqBands[i].setPeaking(fs, EQ_FREQS_HZ[i],
+                                      gain, 1.0);
+                          }
+                          if (snap) eqBands[i].snap();
+                      }
+                      bassShelf.setLowShelf(fs, 100,
+                              bassShelfDbFor(dspBassLevel), 0.9);
+                      if (snap) bassShelf.snap();
+                  }
+
+                  private AudioTrack createTrack(int rate) {
+                      int minBytes = AudioTrack.getMinBufferSize(rate,
+                              AudioFormat.CHANNEL_OUT_STEREO,
+                              AudioFormat.ENCODING_PCM_FLOAT);
+                      // ~250 ms of float stereo: enough headroom
+                      // against underruns under load, small enough
+                      // that EQ/bass/volume changes are heard at
+                      // once while dragging.
+                      int frames = Math.max(4096,
+                              Math.min(16384, rate / 4));
+                      int bytes = Math.max(minBytes, frames * 8);
+                      AudioAttributes attrs = new AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_MEDIA)
+                              .setContentType(
+                                      AudioAttributes.CONTENT_TYPE_MUSIC)
+                              .build();
+                      AudioFormat format = new AudioFormat.Builder()
+                              .setSampleRate(rate)
+                              .setChannelMask(
+                                      AudioFormat.CHANNEL_OUT_STEREO)
+                              .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                              .build();
+                      AudioTrack t = new AudioTrack(attrs, format, bytes,
+                              AudioTrack.MODE_STREAM,
+                              AudioManager.AUDIO_SESSION_ID_GENERATE);
+                      if (t.getState() != AudioTrack.STATE_INITIALIZED) {
+                          try { t.release(); } catch (Exception ignored) {}
+                          throw new IllegalStateException(
+                                  "AudioTrack init failed");
+                      }
+                      return t;
+                  }
+
+                  private void decodeLoop() {
+                      try {
+                          openSource();
+                          if (released) return;
+                          // First decoded block decides the real output
+                          // rate (HE-AAC doubles it); stash it so no
+                          // audio is lost and prepare reports truth.
+                          float[] stash = null;
+                          double stashSec = 0;
+                          int stashFrames = 0;
+                          long deadline = System.currentTimeMillis() + 3000;
+                          while (!released && stash == null && !outputEos
+                                  && System.currentTimeMillis() < deadline) {
+                              Decoded block = decodeNextBlock();
+                              if (block != null && block.frames > 0) {
+                                  stash = block.samples;
+                                  stashSec = block.srcSec;
+                                  stashFrames = block.frames;
+                              } else if (block == null) {
+                                  sleepQuietly(5);
+                              }
+                          }
+                          track = createTrack(sampleRate);
+                          initDsp(sampleRate);
+                          preparedFlag = true;
+                          if (playing) {
+                              acquireWakeLock();
+                              try { track.play(); }
                               catch (Exception ignored) {}
-                              equalizer = null;
                           }
-                          appliedBandLevels = null;
-                          appliedEqEnabled = false;
+                          OnPreparedListener listener = preparedListener;
+                          if (listener != null && !released) {
+                              listener.onPrepared(this);
+                          }
+                          if (stash != null) {
+                              processAndWrite(stash, stashFrames, stashSec);
+                          }
+                          mainLoop();
+                      } catch (Exception ex) {
+                          if (!released) {
+                              Log.w(TAG, "dsp player failed", ex);
+                              OnErrorListener listener = errorListener;
+                              if (listener != null) {
+                                  listener.onError(this, 1, 0);
+                              }
+                          }
+                      } finally {
+                          cleanup();
                       }
-                  } else if (!anyGain && !bassWanted
-                          && equalizer != null) {
-                      try {
-                          if (equalizer.getEnabled()) {
-                              equalizer.setEnabled(false);
-                          }
-                      } catch (Exception ignored) {}
-                      appliedEqEnabled = false;
                   }
-                  if (equalizer != null) {
-                      effectsSessionId = sessionId;
-                      if (liveTrack) effectsBoundLive = true;
-                  }
-                  if (force || bassWanted) {
-                      boolean bassOn = false;
-                      boolean eqOn = false;
-                      try {
-                          bassOn = bassWanted && equalizer != null
-                                  && equalizer.getEnabled();
-                      } catch (Exception ignored) {}
-                      try {
-                          eqOn = equalizer != null && equalizer.getEnabled();
-                      } catch (Exception ignored) {}
-                      int loggedPlayerSession = -1;
-                      try {
-                          if (player != null) {
-                              loggedPlayerSession =
-                                      player.getAudioSessionId();
-                          }
-                      } catch (Exception ignored) {}
-                      Log.i(TAG, "effects bassLevel=" + bassLevel
-                              + " shelfDb=" + bassShelfDb()
-                              + " compensationDb=" + compensationDb()
-                              + " bassEnabled=" + bassOn
-                              + " eqEnabled=" + eqOn
-                              + " session=" + sessionId
-                              + " playerSession=" + loggedPlayerSession);
-                  }
-              }
 
-              // ---- parameter ramp (2026-12-22 slider-noise fix) --
-              // Dragging an EQ/bass/volume slider used to jump the
-              // hardware parameters in instant steps on every
-              // tick (setBandLevel / setVolume),
-              // which the owner heard as repeated extra sounds
-              // through the music. Targets now move freely; the
-              // applied values glide toward them in small steps
-              // every 16 ms (band <= 1.2 dB — bass shelf included —,
-              // volume <= 0.025 per step), so a drag sounds like
-              // one smooth sweep. Track starts / effect recreation
-              // still apply instantly (force), and the crossfade
-              // owns the volume while it runs.
-              private static final Runnable effectRampTick = new Runnable() {
-                  @Override public void run() {
-                      synchronized (LOCK) {
-                          boolean settled = true;
+                  private void openSource() throws Exception {
+                      extractor = new MediaExtractor();
+                      if (dataUri != null) {
+                          extractor.setDataSource(context, dataUri, null);
+                      } else if (dataPath != null) {
+                          extractor.setDataSource(dataPath);
+                      } else {
+                          throw new IllegalStateException("no data source");
+                      }
+                      int trackIndex = -1;
+                      android.media.MediaFormat format = null;
+                      for (int i = 0; i < extractor.getTrackCount(); i++) {
+                          android.media.MediaFormat candidate =
+                                  extractor.getTrackFormat(i);
+                          String mime = candidate.getString(
+                                  android.media.MediaFormat.KEY_MIME);
+                          if (mime != null && mime.startsWith("audio/")) {
+                              trackIndex = i;
+                              format = candidate;
+                              break;
+                          }
+                      }
+                      if (trackIndex < 0 || format == null) {
+                          throw new IllegalStateException("no audio track");
+                      }
+                      extractor.selectTrack(trackIndex);
+                      String mime = format.getString(
+                              android.media.MediaFormat.KEY_MIME);
+                      if (format.containsKey(
+                              android.media.MediaFormat.KEY_DURATION)) {
+                          durationMs = format.getLong(
+                                  android.media.MediaFormat.KEY_DURATION)
+                                  / 1000;
+                      }
+                      sampleRate = format.getInteger(
+                              android.media.MediaFormat.KEY_SAMPLE_RATE);
+                      inputChannels = format.containsKey(
+                              android.media.MediaFormat.KEY_CHANNEL_COUNT)
+                              ? format.getInteger(android.media.MediaFormat
+                                      .KEY_CHANNEL_COUNT) : 2;
+                      if (format.containsKey(
+                              android.media.MediaFormat.KEY_PCM_ENCODING)) {
+                          pcmEncoding = format.getInteger(
+                                  android.media.MediaFormat.KEY_PCM_ENCODING);
+                      }
+                      rawPcm = "audio/raw".equals(mime);
+                      if (!rawPcm) {
+                          codec = MediaCodec.createDecoderByType(mime);
+                          // The container format carries the codec
+                          // config (csd-*) every decoder needs; hand
+                          // it over as-is, asking for float PCM out
+                          // where supported (16-bit otherwise — the
+                          // output format reports the truth either way
+                          // and convertPcm handles both).
                           try {
-                              if (equalizer != null
-                                      && targetBandLevels != null
-                                      && appliedBandLevels != null) {
-                                  int n = Math.min(targetBandLevels.length,
-                                          appliedBandLevels.length);
-                                  for (int band = 0; band < n; band++) {
-                                      int target = targetBandLevels[band];
-                                      int applied = appliedBandLevels[band];
-                                      if (applied == Short.MIN_VALUE) {
-                                          equalizer.setBandLevel(
-                                                  (short) band, (short) target);
-                                          appliedBandLevels[band] =
-                                                  (short) target;
-                                      } else if (applied != target) {
-                                          int step = Math.max(-120,
-                                                  Math.min(120, target - applied));
-                                          int next = applied + step;
-                                          equalizer.setBandLevel(
-                                                  (short) band, (short) next);
-                                          appliedBandLevels[band] =
-                                                  (short) next;
-                                          if (next != target) settled = false;
-                                      }
-                                  }
-                              }
-                              if (player != null && !crossfading
-                                      && targetVolumeValue >= 0
-                                      && appliedVolumeValue >= 0
-                                      && Math.abs(targetVolumeValue
-                                              - appliedVolumeValue) > 0.001f) {
-                                  float diff = targetVolumeValue
-                                          - appliedVolumeValue;
-                                  float step = Math.max(-0.025f,
-                                          Math.min(0.025f, diff));
-                                  appliedVolumeValue += step;
-                                  player.setVolume(appliedVolumeValue,
-                                          appliedVolumeValue);
-                                  if (Math.abs(targetVolumeValue
-                                          - appliedVolumeValue) > 0.001f) {
-                                      settled = false;
-                                  }
-                              }
+                              format.setInteger(
+                                      android.media.MediaFormat
+                                              .KEY_PCM_ENCODING,
+                                      Build.VERSION.SDK_INT >= 24
+                                              ? AudioFormat.ENCODING_PCM_FLOAT
+                                              : AudioFormat
+                                                      .ENCODING_PCM_16BIT);
                           } catch (Exception ignored) {}
-                          if (!settled) {
-                              effectsHandler.postDelayed(this, 16);
+                          codec.configure(format, null, null, 0);
+                          codec.start();
+                      }
+                  }
+
+                  private static final class Decoded {
+                      float[] samples;
+                      int frames;
+                      double srcSec;
+                  }
+
+                  /** Decodes one block of interleaved stereo float, or
+                   *  null when the codec needs more input/time. Sets
+                   *  outputEos at the end of the stream. */
+                  private Decoded decodeNextBlock() throws Exception {
+                      if (rawPcm) return decodeRawBlock();
+                      if (!inputEos) {
+                          int inIndex = codec.dequeueInputBuffer(0);
+                          if (inIndex >= 0) {
+                              java.nio.ByteBuffer in =
+                                      codec.getInputBuffer(inIndex);
+                              int size = in != null
+                                      ? extractor.readSampleData(in, 0) : -1;
+                              if (size < 0) {
+                                  codec.queueInputBuffer(inIndex, 0, 0, 0,
+                                          MediaCodec
+                                                  .BUFFER_FLAG_END_OF_STREAM);
+                                  inputEos = true;
+                              } else {
+                                  codec.queueInputBuffer(inIndex, 0, size,
+                                          extractor.getSampleTime(), 0);
+                                  extractor.advance();
+                              }
+                          }
+                      }
+                      MediaCodec.BufferInfo info =
+                              new MediaCodec.BufferInfo();
+                      int outIndex = codec.dequeueOutputBuffer(info, 10000);
+                      if (outIndex == MediaCodec
+                              .INFO_OUTPUT_FORMAT_CHANGED) {
+                          android.media.MediaFormat out =
+                                  codec.getOutputFormat();
+                          int rate = out.getInteger(
+                                  android.media.MediaFormat.KEY_SAMPLE_RATE);
+                          int channels = out.containsKey(
+                                  android.media.MediaFormat.KEY_CHANNEL_COUNT)
+                                  ? out.getInteger(android.media.MediaFormat
+                                          .KEY_CHANNEL_COUNT) : inputChannels;
+                          int encoding = out.containsKey(
+                                  android.media.MediaFormat.KEY_PCM_ENCODING)
+                                  ? out.getInteger(android.media.MediaFormat
+                                          .KEY_PCM_ENCODING)
+                                  : AudioFormat.ENCODING_PCM_16BIT;
+                          boolean rateChanged = rate != sampleRate
+                                  && track != null;
+                          sampleRate = rate;
+                          inputChannels = channels;
+                          pcmEncoding = encoding;
+                          if (rateChanged) rebuildTrack(rate);
+                          return null;
+                      }
+                      if (outIndex < 0) return null;
+                      java.nio.ByteBuffer out =
+                              codec.getOutputBuffer(outIndex);
+                      Decoded block = null;
+                      if (out != null && info.size > 0) {
+                          block = convertPcm(out, info.offset, info.size,
+                                  info.presentationTimeUs / 1000000.0);
+                      }
+                      boolean eos = (info.flags
+                              & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                      codec.releaseOutputBuffer(outIndex, false);
+                      if (eos) outputEos = true;
+                      return block;
+                  }
+
+                  private Decoded decodeRawBlock() {
+                      java.nio.ByteBuffer buf =
+                              java.nio.ByteBuffer.allocate(65536);
+                      int size = extractor.readSampleData(buf, 0);
+                      if (size < 0) {
+                          outputEos = true;
+                          inputEos = true;
+                          return null;
+                      }
+                      double srcSec = extractor.getSampleTime() / 1000000.0;
+                      extractor.advance();
+                      buf.position(0);
+                      buf.limit(size);
+                      return convertPcm(buf, 0, size, srcSec);
+                  }
+
+                  private Decoded convertPcm(java.nio.ByteBuffer buf,
+                          int offset, int size, double srcSec) {
+                      int channels = Math.max(1, inputChannels);
+                      int bytesPerSample =
+                              pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT
+                                      ? 4
+                                      : pcmEncoding
+                                              == AudioFormat.ENCODING_PCM_8BIT
+                                              ? 1 : 2;
+                      int frames = size / (bytesPerSample * channels);
+                      if (frames <= 0) return null;
+                      float[] samples = new float[frames * 2];
+                      buf.order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                      for (int i = 0; i < frames; i++) {
+                          float left = 0, right = 0;
+                          for (int ch = 0; ch < channels; ch++) {
+                              int pos = offset + (i * channels + ch)
+                                      * bytesPerSample;
+                              float value;
+                              if (bytesPerSample == 4) {
+                                  value = buf.getFloat(pos);
+                              } else if (bytesPerSample == 1) {
+                                  value = ((buf.get(pos) & 0xff) - 128)
+                                          / 128f;
+                              } else {
+                                  value = buf.getShort(pos) / 32768f;
+                              }
+                              if (channels == 1) {
+                                  left = value;
+                                  right = value;
+                              } else if (ch == 0) {
+                                  left += value;
+                              } else if (ch == 1) {
+                                  right += value;
+                              } else if (ch == 2) {
+                                  left += value * 0.5f;
+                                  right += value * 0.5f;
+                              } else {
+                                  left += value * 0.35f;
+                                  right += value * 0.35f;
+                              }
+                          }
+                          samples[i * 2] = left;
+                          samples[i * 2 + 1] = right;
+                      }
+                      Decoded block = new Decoded();
+                      block.samples = samples;
+                      block.frames = frames;
+                      block.srcSec = srcSec;
+                      return block;
+                  }
+
+                  private void rebuildTrack(int rate) {
+                      // Rare mid-stream rate change: keep the audible
+                      // position, rebuild output + DSP at the new rate.
+                      double posSec = getCurrentPosition() / 1000.0;
+                      AudioTrack old = track;
+                      track = null;
+                      if (old != null) {
+                          try { old.pause(); } catch (Exception ignored) {}
+                          try { old.flush(); } catch (Exception ignored) {}
+                          try { old.stop(); } catch (Exception ignored) {}
+                          try { old.release(); } catch (Exception ignored) {}
+                      }
+                      synchronized (segments) {
+                          segments.clear();
+                      }
+                      totalOutWritten = 0;
+                      positionBaseSec = posSec;
+                      track = createTrack(rate);
+                      initDsp(rate);
+                      if (playing) {
+                          try { track.play(); } catch (Exception ignored) {}
+                      }
+                  }
+
+                  private void mainLoop() throws Exception {
+                      while (!released) {
+                          long seek = seekRequestMs;
+                          if (seek >= 0) {
+                              performSeek(seek);
+                              continue;
+                          }
+                          if (outputEos) {
+                              flushWsolaTail();
+                              waitPlayedOut();
+                              continue;
+                          }
+                          Decoded block = decodeNextBlock();
+                          if (block == null) {
+                              sleepQuietly(5);
+                              continue;
+                          }
+                          if (block.frames <= 0) continue;
+                          if (discardUntilSec >= 0) {
+                              double blockEnd = block.srcSec
+                                      + (double) block.frames / sampleRate;
+                              if (blockEnd <= discardUntilSec) continue;
+                              if (block.srcSec < discardUntilSec) {
+                                  int skip = (int) Math.round(
+                                          (discardUntilSec - block.srcSec)
+                                                  * sampleRate);
+                                  if (skip > 0 && skip < block.frames) {
+                                      float[] trimmed = new float[
+                                              (block.frames - skip) * 2];
+                                      System.arraycopy(block.samples,
+                                              skip * 2, trimmed, 0,
+                                              trimmed.length);
+                                      block.samples = trimmed;
+                                      block.frames -= skip;
+                                      block.srcSec += (double) skip
+                                              / sampleRate;
+                                  }
+                              }
+                              discardUntilSec = -1;
+                          }
+                          processAndWrite(block.samples, block.frames,
+                                  block.srcSec);
+                      }
+                  }
+
+                  private void performSeek(long seekMs) {
+                      seekRequestMs = -1;
+                      double targetSec = seekMs / 1000.0;
+                      try {
+                          extractor.seekTo(seekMs * 1000,
+                                  MediaExtractor.SEEK_TO_CLOSEST_SYNC);
+                      } catch (Exception ignored) {}
+                      if (codec != null) {
+                          try { codec.flush(); } catch (Exception ignored) {}
+                      }
+                      inputEos = false;
+                      outputEos = false;
+                      completed = false;
+                      discardUntilSec = targetSec;
+                      resetWsola();
+                      for (Biquad band : eqBands) {
+                          if (band != null) band.resetState();
+                      }
+                      bassShelf.resetState();
+                      if (limiterDelay != null) {
+                          java.util.Arrays.fill(limiterDelay, 0f);
+                      }
+                      if (limiterRequired != null) {
+                          java.util.Arrays.fill(limiterRequired, 1f);
+                      }
+                      limiterGain = 1.0;
+                      synchronized (segments) {
+                          segments.clear();
+                      }
+                      totalOutWritten = 0;
+                      positionBaseSec = targetSec;
+                      AudioTrack t = track;
+                      if (t != null) {
+                          try { t.pause(); } catch (Exception ignored) {}
+                          try { t.flush(); } catch (Exception ignored) {}
+                          if (playing && !released) {
+                              try { t.play(); } catch (Exception ignored) {}
+                          }
+                      }
+                      OnSeekCompleteListener listener = seekCompleteListener;
+                      if (listener != null && !released) {
+                          listener.onSeekComplete(this);
+                      }
+                  }
+
+                  /** After EOS: completion fires only once the last
+                   *  written frame has actually been heard. Seek or
+                   *  release interrupts the wait. */
+                  private void waitPlayedOut() {
+                      while (!released && seekRequestMs < 0) {
+                          AudioTrack t = track;
+                          if (t == null) break;
+                          long head = t.getPlaybackHeadPosition()
+                                  & 0xffffffffL;
+                          if (head >= totalOutWritten - 512) break;
+                          if (!playing) {
+                              sleepQuietly(20);
+                              continue;
+                          }
+                          sleepQuietly(20);
+                      }
+                      if (released || seekRequestMs >= 0) return;
+                      completed = true;
+                      playing = false;
+                      releaseWakeLock();
+                      OnCompletionListener listener = completionListener;
+                      if (listener != null) listener.onCompletion(this);
+                      // Stay alive for repeat-one seek+start on this
+                      // same player; release() ends the thread.
+                      while (!released && seekRequestMs < 0) {
+                          sleepQuietly(25);
+                      }
+                  }
+
+                  /** WSOLA -> EQ -> bass -> limiter/makeup/volume ->
+                   *  AudioTrack, in blocks the track accepts. */
+                  private void processAndWrite(float[] samples, int frames,
+                          double srcSec) {
+                      double speedNow = Math.max(0.5,
+                              Math.min(2.0, dspSpeed));
+                      if (Math.abs(speedNow - 1.0) < 0.001
+                              && !wsStarted) {
+                          writeDspBlock(samples, frames, srcSec, 1.0);
+                          return;
+                      }
+                      wsolaFeed(samples, frames, srcSec);
+                      float[] out = new float[WSOLA_HOP * 2];
+                      double[] outSrcSec = new double[1];
+                      while (!released && seekRequestMs < 0
+                              && wsolaStep(speedNow, out, outSrcSec, false)) {
+                          writeDspBlock(out, WSOLA_HOP, outSrcSec[0],
+                                  speedNow);
+                      }
+                  }
+
+                  private void flushWsolaTail() {
+                      if (!wsStarted) return;
+                      float[] out = new float[WSOLA_HOP * 2];
+                      double[] outSrcSec = new double[1];
+                      double speedNow = Math.max(0.5,
+                              Math.min(2.0, dspSpeed));
+                      int guard = 0;
+                      while (!released && seekRequestMs < 0
+                              && guard++ < 200
+                              && wsolaStep(speedNow, out, outSrcSec, true)) {
+                          writeDspBlock(out, WSOLA_HOP, outSrcSec[0],
+                                  speedNow);
+                      }
+                      resetWsola();
+                  }
+
+                  private void wsolaFeed(float[] samples, int frames,
+                          double srcSec) {
+                      if (!wsStarted) {
+                          wsStarted = true;
+                          wsBaseSec = srcSec;
+                          wsInFrames = 0;
+                          wsAnalysisPos = 0;
+                      }
+                      int needed = (wsInFrames + frames) * 2;
+                      if (needed > wsIn.length) {
+                          float[] bigger = new float[Math.max(needed,
+                                  wsIn.length * 2)];
+                          System.arraycopy(wsIn, 0, bigger, 0,
+                                  wsInFrames * 2);
+                          wsIn = bigger;
+                      }
+                      System.arraycopy(samples, 0, wsIn, wsInFrames * 2,
+                              frames * 2);
+                      wsInFrames += frames;
+                  }
+
+                  /** One WSOLA synthesis hop. Returns false when more
+                   *  input is needed (or the tail is finished). */
+                  private boolean wsolaStep(double speedNow, float[] out,
+                          double[] outSrcSec, boolean flushing) {
+                      int overlap = WSOLA_WINDOW - WSOLA_HOP;
+                      int expected = (int) Math.round(wsAnalysisPos);
+                      int available = wsInFrames - expected;
+                      if (!flushing && available < WSOLA_WINDOW
+                              + WSOLA_TOLERANCE) {
+                          return false;
+                      }
+                      if (flushing && expected >= wsInFrames + overlap) {
+                          return false;
+                      }
+                      int chosen = expected;
+                      boolean haveReference = false;
+                      for (int i = 0; i < overlap; i++) {
+                          if (wsWeight[i] > 0.05f) {
+                              haveReference = true;
+                              break;
+                          }
+                      }
+                      if (haveReference && !flushing
+                              && Math.abs(speedNow - 1.0) >= 0.001) {
+                          double bestScore = -Double.MAX_VALUE;
+                          int from = Math.max(0,
+                                  expected - WSOLA_TOLERANCE);
+                          int to = Math.min(wsInFrames - overlap,
+                                  expected + WSOLA_TOLERANCE);
+                          for (int cand = from; cand <= to; cand += 2) {
+                              double score = 0;
+                              for (int i = 0; i < overlap; i += 4) {
+                                  float w = wsWeight[i];
+                                  if (w <= 0.05f) continue;
+                                  double refL = wsOla[i * 2] / w;
+                                  double refR = wsOla[i * 2 + 1] / w;
+                                  score += refL * wsIn[(cand + i) * 2]
+                                          + refR * wsIn[(cand + i) * 2 + 1];
+                              }
+                              if (score > bestScore) {
+                                  bestScore = score;
+                                  chosen = cand;
+                              }
+                          }
+                      }
+                      for (int i = 0; i < WSOLA_WINDOW; i++) {
+                          int src = chosen + i;
+                          float hann = wsHann[i];
+                          float left = src >= 0 && src < wsInFrames
+                                  ? wsIn[src * 2] : 0f;
+                          float right = src >= 0 && src < wsInFrames
+                                  ? wsIn[src * 2 + 1] : 0f;
+                          wsOla[i * 2] += left * hann;
+                          wsOla[i * 2 + 1] += right * hann;
+                          wsWeight[i] += hann;
+                      }
+                      for (int i = 0; i < WSOLA_HOP; i++) {
+                          float w = Math.max(0.2f, wsWeight[i]);
+                          out[i * 2] = wsOla[i * 2] / w;
+                          out[i * 2 + 1] = wsOla[i * 2 + 1] / w;
+                      }
+                      System.arraycopy(wsOla, WSOLA_HOP * 2, wsOla, 0,
+                              (WSOLA_WINDOW - WSOLA_HOP) * 2);
+                      System.arraycopy(wsWeight, WSOLA_HOP, wsWeight, 0,
+                              WSOLA_WINDOW - WSOLA_HOP);
+                      java.util.Arrays.fill(wsOla,
+                              (WSOLA_WINDOW - WSOLA_HOP) * 2,
+                              WSOLA_WINDOW * 2, 0f);
+                      java.util.Arrays.fill(wsWeight,
+                              WSOLA_WINDOW - WSOLA_HOP, WSOLA_WINDOW, 0f);
+                      outSrcSec[0] = wsBaseSec + (double) chosen
+                              / sampleRate;
+                      wsAnalysisPos = chosen + WSOLA_HOP * speedNow;
+                      // Drop consumed input so the buffer stays small.
+                      int drop = (int) Math.floor(wsAnalysisPos)
+                              - WSOLA_WINDOW - WSOLA_TOLERANCE;
+                      if (drop > 4096) {
+                          drop = Math.min(drop, wsInFrames);
+                          System.arraycopy(wsIn, drop * 2, wsIn, 0,
+                                  (wsInFrames - drop) * 2);
+                          wsInFrames -= drop;
+                          wsAnalysisPos -= drop;
+                          wsBaseSec += (double) drop / sampleRate;
+                      }
+                      return true;
+                  }
+
+                  /** EQ + bass + limiter/makeup/volume, then a
+                   *  non-blocking write loop that stays responsive
+                   *  to pause/seek/release while the buffer is full. */
+                  private void writeDspBlock(float[] samples, int frames,
+                          double srcSec, double srcPerOut) {
+                      if (!dspReady || frames <= 0) return;
+                      float[] buf = new float[frames * 2];
+                      System.arraycopy(samples, 0, buf, 0, frames * 2);
+                      updateDspTargets(false);
+                      for (Biquad band : eqBands) band.process(buf, frames);
+                      bassShelf.process(buf, frames);
+                      double makeupTargetDb = makeupDbFor(dspEqGains,
+                              dspBassLevel);
+                      double makeupK = 1 - Math.exp(-1.0
+                              / (0.08 * sampleRate));
+                      double volumeK = 1 - Math.exp(-1.0
+                              / (0.025 * sampleRate));
+                      double attackK = 1 - Math.exp(-1.0
+                              / (0.001 * sampleRate));
+                      double releaseK = 1 - Math.exp(-1.0
+                              / (0.12 * sampleRate));
+                      int delayFrames = limiterDelay.length / 2;
+                      for (int i = 0; i < frames; i++) {
+                          makeupCurrentDb += (makeupTargetDb
+                                  - makeupCurrentDb) * makeupK;
+                          // Ceiling: 0 dBFS flat (transparent), easing
+                          // to -0.5 dBFS after makeup once boost (and
+                          // therefore makeup) is in play — margin for
+                          // intersample peaks at the DAC.
+                          double ceilingDb = -0.5 * Math.min(1.0,
+                                  makeupCurrentDb / 0.3)
+                                  - makeupCurrentDb;
+                          double ceiling = Math.pow(10, ceilingDb / 20);
+                          float inL = buf[i * 2];
+                          float inR = buf[i * 2 + 1];
+                          double peak = Math.max(Math.abs(inL),
+                                  Math.abs(inR));
+                          double required = peak > ceiling
+                                  ? ceiling / peak : 1.0;
+                          // True lookahead: the gain target is the
+                          // minimum required gain over the whole
+                          // delay window, so reduction is already
+                          // in place when a peak exits the delay
+                          // and only releases after it has passed.
+                          // (A plain envelope follower releases
+                          // between bass peaks and lets the delayed
+                          // peak overshoot — measured in simulation.)
+                          limiterRequired[limiterIndex] = (float) required;
+                          double windowMin = 1.0;
+                          for (float r : limiterRequired) {
+                              if (r < windowMin) windowMin = r;
+                          }
+                          if (windowMin < limiterGain) {
+                              limiterGain += (windowMin - limiterGain)
+                                      * attackK;
+                          } else {
+                              limiterGain += (windowMin - limiterGain)
+                                      * releaseK;
+                          }
+                          int slot = limiterIndex * 2;
+                          float delayedL = limiterDelay[slot];
+                          float delayedR = limiterDelay[slot + 1];
+                          limiterDelay[slot] = inL;
+                          limiterDelay[slot + 1] = inR;
+                          limiterIndex = (limiterIndex + 1) % delayFrames;
+                          volumeCurrent += (volumeTarget - volumeCurrent)
+                                  * volumeK;
+                          double gain = limiterGain
+                                  * Math.pow(10, makeupCurrentDb / 20)
+                                  * volumeCurrent;
+                          buf[i * 2] = softCeiling(delayedL * gain);
+                          buf[i * 2 + 1] = softCeiling(delayedR * gain);
+                      }
+                      synchronized (segments) {
+                          segments.addLast(new double[] {
+                                  totalOutWritten, srcSec, srcPerOut });
+                          while (segments.size() > 512) {
+                              segments.removeFirst();
+                          }
+                      }
+                      int written = 0;
+                      while (written < frames && !released
+                              && seekRequestMs < 0) {
+                          AudioTrack t = track;
+                          if (t == null) return;
+                          int count;
+                          try {
+                              count = t.write(buf, written * 2,
+                                      (frames - written) * 2,
+                                      AudioTrack.WRITE_NON_BLOCKING);
+                          } catch (Exception ex) {
+                              return;
+                          }
+                          if (count > 0) {
+                              written += count / 2;
+                              totalOutWritten += count / 2;
+                          } else {
+                              sleepQuietly(8);
                           }
                       }
                   }
-              };
 
-              private static void scheduleEffectRampLocked() {
-                  effectsHandler.removeCallbacks(effectRampTick);
-                  effectsHandler.postDelayed(effectRampTick, 16);
-              }
+                  /** Last-resort soft ceiling above 0.95: the limiter
+                   *  should never let signal reach here, but if a
+                   *  transient slips the lookahead it bends instead
+                   *  of hard-clipping into distortion. */
+                  private float softCeiling(double value) {
+                      double abs = Math.abs(value);
+                      if (abs <= 0.95) return (float) value;
+                      double bent = 0.95 + 0.049 * Math.tanh(
+                              (abs - 0.95) / 0.049);
+                      return (float) (value < 0 ? -bent : bent);
+                  }
 
-              /** Playback speed 0.5-2x, pitch preserved (v25),
-               *  via Android's own PlaybackParams. Applied only
-               *  when the speed actually changed (2026-12-22):
-               *  the settings command runs on every EQ/bass
-               *  slider tick, and calling setPlaybackParams per
-               *  tick — even with the same speed — churns the
-               *  audio pipeline audibly while dragging. */
-              private static void applySpeedLocked() {
-                  if (player == null || !prepared) return;
-                  if (Build.VERSION.SDK_INT < 23) return;
-                  if (Math.abs(speed - appliedSpeedValue) < 0.001) return;
-                  try {
-                      player.setPlaybackParams(new PlaybackParams()
-                              .setSpeed((float) speed)
-                              .setPitch(1.0f));
-                      appliedSpeedValue = speed;
-                  } catch (Exception ex) {
-                      Log.w(TAG, "setSpeed failed", ex);
+                  private void sleepQuietly(long ms) {
+                      try { Thread.sleep(ms); }
+                      catch (InterruptedException ignored) {}
+                  }
+
+                  private void cleanup() {
+                      AudioTrack t = track;
+                      track = null;
+                      if (t != null) {
+                          try { t.pause(); } catch (Exception ignored) {}
+                          try { t.flush(); } catch (Exception ignored) {}
+                          try { t.stop(); } catch (Exception ignored) {}
+                          try { t.release(); } catch (Exception ignored) {}
+                      }
+                      if (codec != null) {
+                          try { codec.stop(); } catch (Exception ignored) {}
+                          try { codec.release(); } catch (Exception ignored) {}
+                          codec = null;
+                      }
+                      if (extractor != null) {
+                          try { extractor.release(); }
+                          catch (Exception ignored) {}
+                          extractor = null;
+                      }
+                      releaseWakeLock();
                   }
               }
 
               // ---- crossfade (v25) -------------------------------------
-              // True two-player blend on the same stable session:
-              // near the end of a song the next is prepared on a
-              // second MediaPlayer, volumes ramp across, then the
+              // True two-player blend: near the end of a song the
+              // next is prepared on a second DspPlayer, volumes
+              // ramp across, then the
               // players swap. Any pause/seek/skip/stop cancels
               // cleanly back to normal single-player playback.
               // Repeat-one and end-of-queue (repeat off) never
@@ -3613,22 +4404,7 @@ jobs:
                               Math.min(crossfadeSec, remaining));
                       nextPrepared = false;
                       try {
-                          nextPlayer = new MediaPlayer();
-                          try {
-                              nextPlayer.setWakeMode(appContext,
-                                      android.os.PowerManager.PARTIAL_WAKE_LOCK);
-                          } catch (Exception ignored) {}
-                          nextPlayer.setAudioAttributes(
-                                  new AudioAttributes.Builder()
-                                          .setUsage(AudioAttributes.USAGE_MEDIA)
-                                          .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                                          .build());
-                          int sessionId = stableSessionIdLocked();
-                          if (sessionId > 0) {
-                              try {
-                                  nextPlayer.setAudioSessionId(sessionId);
-                              } catch (Exception ignored) {}
-                          }
+                          nextPlayer = new DspPlayer(appContext);
                           if (nextTrack.ref.startsWith("content://")) {
                               nextPlayer.setDataSource(appContext,
                                       Uri.parse(nextTrack.ref));
@@ -3641,9 +4417,9 @@ jobs:
                           }
                           nextPlayer.setVolume(0f, 0f);
                           nextPlayer.setOnPreparedListener(
-                                  new MediaPlayer.OnPreparedListener() {
+                                  new DspPlayer.OnPreparedListener() {
                               @Override
-                              public void onPrepared(MediaPlayer mp) {
+                              public void onPrepared(DspPlayer mp) {
                                   synchronized (LOCK) {
                                       if (mp != nextPlayer) return;
                                       nextPrepared = true;
@@ -3660,12 +4436,9 @@ jobs:
                                           } catch (Exception ignored) {}
                                       }
                                       try {
-                                          if (Build.VERSION.SDK_INT >= 23) {
-                                              mp.setPlaybackParams(
-                                                      new PlaybackParams()
-                                                              .setSpeed((float) speed)
-                                                              .setPitch(1.0f));
-                                          }
+                                          // Speed rides the DSP
+                                          // snapshot (WSOLA, pitch kept).
+                                          applyDspSettingsLocked();
                                           mp.start();
                                           crossfading = true;
                                           crossfadeStartedAtMs =
@@ -3678,9 +4451,9 @@ jobs:
                               }
                           });
                           nextPlayer.setOnErrorListener(
-                                  new MediaPlayer.OnErrorListener() {
+                                  new DspPlayer.OnErrorListener() {
                               @Override
-                              public boolean onError(MediaPlayer mp, int what, int extra) {
+                              public boolean onError(DspPlayer mp, int what, int extra) {
                                   synchronized (LOCK) {
                                       if (mp == nextPlayer) {
                                           cancelCrossfadeLocked();
@@ -3704,8 +4477,11 @@ jobs:
                   double frac = crossfadeDurationSec > 0
                           ? Math.min(1.0, elapsed / crossfadeDurationSec)
                           : 1.0;
-                  double comp = Math.pow(10, compensationDb() / 20.0);
-                  double base = volume * comp * (ducked ? 0.3 : 1.0);
+                  // No volume compensation in the own-DSP chain:
+                  // the limiter + makeup inside each player hold
+                  // loudness, so the crossfade base is the plain
+                  // user volume (x duck).
+                  double base = volume * (ducked ? 0.3 : 1.0);
                   try {
                       float outGain = (float) (base * Math.cos(frac * Math.PI / 2));
                       float inGain = (float) (base * Math.sin(frac * Math.PI / 2));
@@ -3716,7 +4492,7 @@ jobs:
                       finishCrossfadeLocked();
                       return;
                   }
-                  scheduleCrossfadeCheckLocked();
+                  scheduleCrossfadeCheckLocked(50);
               }
 
               private static void finishCrossfadeLocked() {
@@ -3726,7 +4502,7 @@ jobs:
                       cancelCrossfadeLocked();
                       return;
                   }
-                  MediaPlayer old = player;
+                  DspPlayer old = player;
                   player = nextPlayer;
                   nextPlayer = null;
                   nextPrepared = false;
@@ -3746,9 +4522,9 @@ jobs:
                   // The incoming player needs the same completion/
                   // error behaviour as a normally loaded track.
                   player.setOnCompletionListener(
-                          new MediaPlayer.OnCompletionListener() {
+                          new DspPlayer.OnCompletionListener() {
                       @Override
-                      public void onCompletion(MediaPlayer mp) {
+                      public void onCompletion(DspPlayer mp) {
                           synchronized (LOCK) {
                               try {
                                   if (crossfading && mp == player) {
@@ -3770,9 +4546,9 @@ jobs:
                       }
                   });
                   player.setOnErrorListener(
-                          new MediaPlayer.OnErrorListener() {
+                          new DspPlayer.OnErrorListener() {
                       @Override
-                      public boolean onError(MediaPlayer mp, int what, int extra) {
+                      public boolean onError(DspPlayer mp, int what, int extra) {
                           synchronized (LOCK) {
                               Log.w(TAG, "player error what=" + what
                                       + " extra=" + extra);
@@ -3796,7 +4572,7 @@ jobs:
                   }
                   applyVolumeLocked();
                   applySpeedLocked();
-                  applyEffectsLocked(true);
+                  applyDspSettingsLocked();
                   updateSessionLocked();
                   postNotificationLocked(null);
                   persistMirrorLocked(true);
@@ -3820,46 +4596,22 @@ jobs:
                   }
               }
 
-              private static void releaseEffectsLocked() {
-                  if (equalizer != null) {
-                      try { equalizer.release(); } catch (Exception ignored) {}
-                      equalizer = null;
-                  }
-                  appliedBandLevels = null;
-                  targetBandLevels = null;
-                  appliedEqEnabled = false;
-                  effectsSessionId = -1;
-                  effectsBoundLive = false;
-                  effectsHandler.removeCallbacks(effectRampTick);
-                  eqFailed = false;
-              }
-
               private static void applyVolumeLocked() {
                   if (player == null) return;
                   try {
-                      // User volume x partial preamp compensation
-                      // (headroom for EQ boosts only — bass has
-                      // zero compensation, see
-                      // compensationDb) x duck factor.
-                      double comp = Math.pow(10, compensationDb() / 20.0);
-                      float value = (float) (volume * comp
+                      // Plain user volume x duck factor. There is
+                      // NO compensation cut anymore (2026-12-22 own
+                      // DSP): headroom is float, peaks are held by
+                      // the in-player limiter and makeup gain gives
+                      // loudness back, so raising bass/EQ never
+                      // turns the music down. The player glides to
+                      // the new value per sample, so slider drags
+                      // and ducking stay click-free. While a
+                      // crossfade runs it owns both volumes.
+                      if (crossfading) return;
+                      float value = (float) (volume
                               * (ducked ? 0.3 : 1.0));
-                      targetVolumeValue = value;
-                      // Small changes (slider drags, compensation
-                      // following the bass/EQ sliders) glide via
-                      // the ramp instead of stepping per tick —
-                      // part of the 2026-12-22 slider-noise fix.
-                      // First apply, ducking and big jumps stay
-                      // instant, and the crossfade owns volume
-                      // while it runs.
-                      if (crossfading || appliedVolumeValue < 0
-                              || Math.abs(value - appliedVolumeValue) > 0.3f) {
-                          player.setVolume(value, value);
-                          appliedVolumeValue = value;
-                      } else if (Math.abs(value - appliedVolumeValue)
-                              > 0.001f) {
-                          scheduleEffectRampLocked();
-                      }
+                      player.setVolume(value, value);
                   } catch (Exception ignored) {}
               }
 
@@ -7144,11 +7896,10 @@ jobs:
           #   while it holds that grant (Settings.System.canWrite);
           #   the Ringtone plugin checks it and opens the system's own
           #   grant screen for VeloTone when it is missing.
-          # - MODIFY_AUDIO_SETTINGS (v24): Android's built-in
-          #   audiofx Equalizer requires it to control
-          #   effects on the player's session. It was missing, so
-          #   bass boost silently did nothing on the owner's
-          #   Samsung (normal permission, no user prompt).
+          # - No MODIFY_AUDIO_SETTINGS: since 2026-12-22 bass/EQ
+          #   run in VeloTone's own DSP player, not Android's
+          #   system audio effects, so the permission the old
+          #   audiofx Equalizer needed is gone entirely.
           permissions = (
               '    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />\n'
               '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n'
@@ -7158,18 +7909,7 @@ jobs:
               '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n'
               '    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />\n'
               '    <uses-permission android:name="android.permission.WRITE_SETTINGS" />\n'
-              '    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n'
           )
-          # V24: an existing manifest that already has the older
-          # permissions must still gain MODIFY_AUDIO_SETTINGS.
-          if ("android.permission.READ_MEDIA_AUDIO" in xml
-                  and "android.permission.MODIFY_AUDIO_SETTINGS" not in xml
-                  and "<application" in xml):
-              xml = xml.replace(
-                  "<application",
-                  '    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <application',
-                  1)
-              print("MODIFY_AUDIO_SETTINGS injected into AndroidManifest.xml")
           if "android.permission.READ_MEDIA_AUDIO" not in xml:
               if "<application" not in xml:
                   print("ERROR: <application> not found in AndroidManifest.xml")
