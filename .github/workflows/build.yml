@@ -991,14 +991,23 @@ jobs:
         # Android project and registers it in MainActivity; it
         # runs on every build, after the artwork step (whose
         # registration it appends to), and is idempotent.
+        # White-strip fix (2026-12-23): the plugin also paints
+        # the system bars in the app colour on normal screens
+        # (setSystemBars, theme-synced from the web layer), the
+        # immersive animation draws edge-to-edge on black, and
+        # this step paints the template themes' bars/window
+        # background in styles.xml so no white strip shows from
+        # launch on any screen.
         run: |
           python3 - <<'PYEOF'
-          import os, sys
+          import os, re, sys
           pkg_dir = "android/app/src/main/java/com/velotone/offlineapp"
           os.makedirs(pkg_dir, exist_ok=True)
           java_source = r'''package com.velotone.offlineapp;
 
           import android.app.Activity;
+          import android.graphics.Color;
+          import android.graphics.drawable.ColorDrawable;
           import android.os.Build;
           import android.view.View;
           import android.view.Window;
@@ -1017,13 +1026,102 @@ jobs:
            * full-screen music animation is open and returns to
            * the normal screen-off behaviour when they close.
            * setImmersive({on}) hides or restores the status and
-           * navigation bars for the animation. Both are plain
-           * window operations: no permission is needed for
-           * either, and failures are swallowed -- keeping the
-           * screen on must never break playback.
+           * navigation bars for the animation.
+           * setSystemBars({color, light}) paints the status and
+           * navigation bars (and the window background behind
+           * them) in the app's own theme colour on normal
+           * screens, so the clock/battery sit on the app colour
+           * instead of the template theme's white strip
+           * (2026-12-23). All are plain window operations: no
+           * permission is needed, and failures are swallowed --
+           * keeping the screen on must never break playback.
            */
           @CapacitorPlugin(name = "KeepScreenOn")
           public class KeepScreenOnPlugin extends Plugin {
+
+              /** Last normal-screen bar colour, restored after
+               *  the immersive animation closes. */
+              private int barColor = Color.parseColor("#070b14");
+              private boolean barLight = false;
+
+              @Override
+              public void load() {
+                  // Dark app-colour bars from the first frame,
+                  // before the web layer syncs the picked theme:
+                  // no white strip on launch either.
+                  runOnUi(new Runnable() {
+                      @Override
+                      public void run() {
+                          applySystemBars(barColor, barLight);
+                      }
+                  });
+              }
+
+              @PluginMethod
+              public void setSystemBars(PluginCall call) {
+                  final String color = call.getString("color", "#070b14");
+                  final boolean light =
+                          Boolean.TRUE.equals(call.getBoolean("light", false));
+                  runOnUi(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              barColor = Color.parseColor(color);
+                          } catch (Exception ignored) {
+                              // Keep the previous colour on junk input.
+                          }
+                          barLight = light;
+                          applySystemBars(barColor, barLight);
+                      }
+                  });
+                  call.resolve();
+              }
+
+              /** Paints both bars + window background one colour
+               *  and picks dark icons only for a light theme. */
+              private void applySystemBars(int color, boolean light) {
+                  Window window = window();
+                  if (window == null) {
+                      return;
+                  }
+                  try {
+                      window.setStatusBarColor(color);
+                      window.setNavigationBarColor(color);
+                      window.setBackgroundDrawable(new ColorDrawable(color));
+                      View decor = window.getDecorView();
+                      decor.setBackgroundColor(color);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                          WindowInsetsController controller =
+                                  window.getInsetsController();
+                          if (controller != null) {
+                              int appearance = light
+                                      ? WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                              | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                                      : 0;
+                              controller.setSystemBarsAppearance(
+                                      appearance,
+                                      WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                              | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+                          }
+                      } else {
+                          int flags = decor.getSystemUiVisibility();
+                          if (light) {
+                              flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                  flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                              }
+                          } else {
+                              flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                  flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                              }
+                          }
+                          decor.setSystemUiVisibility(flags);
+                      }
+                  } catch (Exception ignored) {
+                      // Bar colour is cosmetic; never break playback.
+                  }
+              }
 
               @PluginMethod
               public void set(PluginCall call) {
@@ -1062,15 +1160,31 @@ jobs:
                                   return;
                               }
                               if (on) {
+                                  // Truly full-screen: content draws
+                                  // edge-to-edge under the hidden
+                                  // bars, on a black window, so no
+                                  // white strip can remain above the
+                                  // animation (2026-12-23). Swipe
+                                  // still reveals the bars briefly.
+                                  window.setDecorFitsSystemWindows(false);
+                                  window.setBackgroundDrawable(
+                                          new ColorDrawable(Color.BLACK));
+                                  window.getDecorView()
+                                          .setBackgroundColor(Color.BLACK);
                                   controller.setSystemBarsBehavior(
                                           WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
                                   controller.hide(WindowInsets.Type.systemBars());
                               } else {
+                                  window.setDecorFitsSystemWindows(true);
                                   controller.show(WindowInsets.Type.systemBars());
+                                  applySystemBars(barColor, barLight);
                               }
                           } else {
                               View decor = window.getDecorView();
                               if (on) {
+                                  window.setBackgroundDrawable(
+                                          new ColorDrawable(Color.BLACK));
+                                  decor.setBackgroundColor(Color.BLACK);
                                   decor.setSystemUiVisibility(
                                           View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                                                   | View.SYSTEM_UI_FLAG_FULLSCREEN
@@ -1080,6 +1194,7 @@ jobs:
                                                   | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
                               } else {
                                   decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+                                  applySystemBars(barColor, barLight);
                               }
                           }
                       }
@@ -1123,6 +1238,53 @@ jobs:
               verify_src = f.read()
           if "registerPlugin(KeepScreenOnPlugin.class);" not in verify_src:
               print("ERROR: registerPlugin(KeepScreenOnPlugin.class); missing from MainActivity.java after patch")
+              sys.exit(1)
+          # White-strip fix (2026-12-23): the Capacitor template
+          # theme leaves the status/navigation bars white above
+          # every screen. Paint the launch + app themes' bars and
+          # window background in the app colour from the first
+          # frame; the plugin then keeps them synced to the
+          # picked theme (setSystemBars) and hides them fully
+          # for the animation (setImmersive). Idempotent: items
+          # are replaced in place when already present.
+          styles_path = "android/app/src/main/res/values/styles.xml"
+          if os.path.exists(styles_path):
+              with open(styles_path, "r", encoding="utf-8") as f:
+                  styles = f.read()
+              bar_items = (
+                  '        <item name="android:windowBackground">#070b14</item>\n'
+                  '        <item name="android:statusBarColor">#070b14</item>\n'
+                  '        <item name="android:navigationBarColor">#070b14</item>\n'
+                  '        <item name="android:windowLightStatusBar">false</item>\n'
+                  '        <item name="android:windowLightNavigationBar">false</item>\n'
+              )
+              for style_name in ("AppTheme.NoActionBar", "AppTheme.NoActionBarLaunch"):
+                  marker = '<style name="' + style_name + '"'
+                  start = styles.find(marker)
+                  if start < 0:
+                      print("ERROR: " + style_name + " not found in styles.xml")
+                      sys.exit(1)
+                  open_end = styles.find(">", start)
+                  close = styles.find("</style>", open_end)
+                  if open_end < 0 or close < 0:
+                      print("ERROR: malformed " + style_name + " in styles.xml")
+                      sys.exit(1)
+                  body = styles[open_end + 1:close]
+                  for item_name in ("android:windowBackground",
+                                    "android:statusBarColor",
+                                    "android:navigationBarColor",
+                                    "android:windowLightStatusBar",
+                                    "android:windowLightNavigationBar"):
+                      body = re.sub(
+                          r'\s*<item name="' + re.escape(item_name) + r'">[^<]*</item>',
+                          "", body)
+                  styles = (styles[:open_end + 1] + "\n" + bar_items
+                            + body.strip("\n") + "\n    " + styles[close:])
+              with open(styles_path, "w", encoding="utf-8") as f:
+                  f.write(styles)
+              print("styles.xml system bars painted in app colour (no white strip)")
+          else:
+              print("ERROR: styles.xml not found for system-bar colours")
               sys.exit(1)
           PYEOF
 
