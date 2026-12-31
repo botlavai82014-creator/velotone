@@ -1464,6 +1464,9 @@ jobs:
               // crossfade seconds between songs (0 = off).
               private static double speed = 1.0;
               private static double crossfadeSec = 0;
+              // V28 sleep timer: stop at the end of the current
+              // song instead of advancing (repeat-one included).
+              private static boolean sleepAtSongEnd = false;
               private static DspPlayer nextPlayer = null;
               private static boolean nextPrepared = false;
               private static int crossfadeNextIndex = -1;
@@ -1706,6 +1709,10 @@ jobs:
                           speed = clampSpeed(mirror.optDouble("speed", 1.0));
                           crossfadeSec = Math.max(0, Math.min(12,
                                   mirror.optDouble("crossfadeSec", 0)));
+                          if (mirror.has("sleepAtSongEnd")) {
+                              sleepAtSongEnd = mirror.optBoolean(
+                                      "sleepAtSongEnd", false);
+                          }
                           if (mirrorIsPlaying) {
                               notificationDismissed = false;
                           }
@@ -1981,6 +1988,7 @@ jobs:
                       root.put("volume", volume);
                       root.put("speed", speed);
                       root.put("crossfadeSec", crossfadeSec);
+                      root.put("sleepAtSongEnd", sleepAtSongEnd);
                       File file = new File(appContext.getFilesDir(), MIRROR_FILE);
                       File tmp = new File(appContext.getFilesDir(), MIRROR_FILE + ".tmp");
                       FileOutputStream out = new FileOutputStream(tmp);
@@ -2044,6 +2052,8 @@ jobs:
                       speed = clampSpeed(mirror.optDouble("speed", 1.0));
                       crossfadeSec = Math.max(0, Math.min(12,
                               mirror.optDouble("crossfadeSec", 0)));
+                      sleepAtSongEnd = mirror.optBoolean(
+                              "sleepAtSongEnd", false);
                       } catch (Exception ignored) {}
               }
 
@@ -2780,6 +2790,7 @@ jobs:
                               if (options.has("volume")) volume = clamp01(options.optDouble("volume", volume));
                               if (options.has("speed")) speed = clampSpeed(options.optDouble("speed", speed));
                               if (options.has("crossfadeSec")) crossfadeSec = Math.max(0, Math.min(12, options.optDouble("crossfadeSec", crossfadeSec)));
+                              if (options.has("sleepAtSongEnd")) sleepAtSongEnd = options.optBoolean("sleepAtSongEnd", sleepAtSongEnd);
                               // V25: persist even while inactive — a slider
                               // change made before engage was lost when the
                               // panel took over from the persisted mirror
@@ -2832,6 +2843,10 @@ jobs:
                               if (options.has("speed")) speed = clampSpeed(options.optDouble("speed", speed));
                               double oldCrossfadeSec = crossfadeSec;
                               if (options.has("crossfadeSec")) crossfadeSec = Math.max(0, Math.min(12, options.optDouble("crossfadeSec", crossfadeSec)));
+                              if (options.has("sleepAtSongEnd")) {
+                                  sleepAtSongEnd = options.optBoolean("sleepAtSongEnd", sleepAtSongEnd);
+                                  if (sleepAtSongEnd) cancelCrossfadeLocked();
+                              }
                               applyDspSettingsLocked();
                               applyVolumeLocked();
                               applySpeedLocked();
@@ -3057,7 +3072,12 @@ jobs:
                                           finishCrossfadeLocked();
                                           return;
                                       }
-                                      if ("one".equals(repeat)) {
+                                      if (sleepAtSongEnd) {
+                                          // V28: stop at this
+                                          // song's end, repeat-one
+                                          // does not restart it.
+                                          advanceLocked(1, true);
+                                      } else if ("one".equals(repeat)) {
                                           mp.seekTo(0);
                                           mp.start();
                                           updateSessionLocked();
@@ -3180,6 +3200,20 @@ jobs:
               private static void advanceLocked(int direction, boolean auto) {
                   if (queue.isEmpty()) return;
                   if (!auto) cancelCrossfadeLocked();
+                  // V28 sleep timer: at the natural end of the
+                  // song, stop instead of advancing. The song
+                  // stays loaded, paused at its end, panel up.
+                  if (auto && direction == 1 && sleepAtSongEnd) {
+                      sleepAtSongEnd = false;
+                      wantPlay = false;
+                      mirrorIsPlaying = false;
+                      cancelCrossfadeLocked();
+                      pauseLocked();
+                      updateSessionLocked();
+                      postNotificationLocked(null);
+                      persistMirrorLocked(true);
+                      return;
+                  }
                   if (direction == -1 && !auto
                           && currentPositionLocked() > 3) {
                       seekLocked(0);
@@ -3694,9 +3728,14 @@ jobs:
                   private double makeupCurrentDb = 0;
 
                   // WSOLA state (decode thread only).
-                  private static final int WSOLA_WINDOW = 1024;
-                  private static final int WSOLA_HOP = 256;
-                  private static final int WSOLA_TOLERANCE = 256;
+                  // V28: larger WSOLA window (2048) for cleaner
+                  // pitch-preserved speed, especially 0.5x-0.75x
+                  // where the old 1024 window sounded watery on
+                  // bass-heavy songs. The value/ratio path itself
+                  // was re-verified end to end this round.
+                  private static final int WSOLA_WINDOW = 2048;
+                  private static final int WSOLA_HOP = 512;
+                  private static final int WSOLA_TOLERANCE = 512;
                   private float[] wsIn = new float[WSOLA_WINDOW * 4 * 2];
                   private int wsInFrames = 0;
                   private double wsAnalysisPos = 0;
@@ -4517,7 +4556,10 @@ jobs:
               
               private static void scheduleCrossfadeCheckLocked(long delayMs) {
                   fadeHandler.removeCallbacks(crossfadeTick);
-                  if (crossfadeSec > 0 && active && wantPlay) {
+                  // V28: no crossfade into the next song when
+                  // the sleep timer stops at this song's end.
+                  if (crossfadeSec > 0 && active && wantPlay
+                          && !sleepAtSongEnd) {
                       fadeHandler.postDelayed(crossfadeTick, delayMs);
                   }
               }
@@ -4541,6 +4583,7 @@ jobs:
 
               private static void crossfadeStepLocked() {
                   if (!active || !wantPlay || crossfadeSec <= 0
+                          || sleepAtSongEnd
                           || player == null || !prepared) {
                       return;
                   }
@@ -5730,7 +5773,7 @@ jobs:
                               conn.setReadTimeout(timeoutMs);
                               conn.setInstanceFollowRedirects(true);
                               conn.setRequestProperty("User-Agent",
-                                      "VeloTone/27 (Android; lyrics)");
+                                      "VeloTone/28 (Android; lyrics)");
                               conn.setRequestProperty("Accept",
                                       "application/json, text/plain, */*");
                               int status = conn.getResponseCode();
@@ -5803,6 +5846,16 @@ jobs:
               public void syncWidgetLyrics(PluginCall call) {
                   try {
                       VeloToneWidgets.saveLyrics(getContext(), call.getData());
+                  } catch (Exception ignored) {}
+                  call.resolve();
+              }
+
+              /** App theme colours for the home-screen widgets
+               *  (V28: widget colour follows the app theme). */
+              @PluginMethod
+              public void syncWidgetTheme(PluginCall call) {
+                  try {
+                      VeloToneWidgets.saveTheme(getContext(), call.getData());
                   } catch (Exception ignored) {}
                   call.resolve();
               }
@@ -6015,7 +6068,7 @@ jobs:
               sys.exit(1)
           PYEOF
 
-      - name: Remove lyrics AI, stamp version 27
+      - name: Remove lyrics AI, stamp version 28
         # V23 FINAL lyrics round (owner order 2026-12-13): AI
         # alignment is removed ENTIRELY — no model download, no
         # "Use AI" option, no ONNX code path. Lyrics use server /
@@ -6025,7 +6078,7 @@ jobs:
         # AlignmentPlugin.java from projects built by older
         # rounds, strips its MainActivity registration, removes
         # the ONNX Runtime (and old Vosk) dependency so the APK
-        # shrinks, stamps versionCode/versionName 27, and keeps
+        # shrinks, stamps versionCode/versionName 28, and keeps
         # both ARM ABIs. Idempotent; runs on every build.
         run: |
           python3 - <<'PYEOF'
@@ -6054,13 +6107,13 @@ jobs:
                   gradle = re.sub(r"[^\n]*" + dep + r"[^\n]*\n", "", gradle)
                   changed = True
                   print(dep + " removed from app/build.gradle (AI removed in v23)")
-          # V27 version stamp: versionCode/versionName 27 so every
+          # V28 version stamp: versionCode/versionName 28 so every
           # APK states its version and installs over the previous.
-          gradle, _n = re.subn(r"versionCode\s+\d+", "versionCode 27", gradle, count=1)
-          gradle, _n2 = re.subn(r'versionName\s+"[^"]*"', 'versionName "27"', gradle, count=1)
+          gradle, _n = re.subn(r"versionCode\s+\d+", "versionCode 28", gradle, count=1)
+          gradle, _n2 = re.subn(r'versionName\s+"[^"]*"', 'versionName "28"', gradle, count=1)
           if _n or _n2:
               changed = True
-              print("versionCode/versionName set to 27")
+              print("versionCode/versionName set to 28")
           if "abiFilters" not in gradle:
               anchor = "defaultConfig {"
               if anchor not in gradle:
@@ -6568,10 +6621,31 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
+              /** Re-renders with the stored state after a theme
+               *  change (V28: widget colour follows app theme). */
+              public static void refreshTheme(Context context) {
+                  if (context == null) return;
+                  try {
+                      SharedPreferences prefs = context.getSharedPreferences(
+                              PREFS, Context.MODE_PRIVATE);
+                      updateAll(context,
+                              prefs.getString("title", "VeloTone"),
+                              prefs.getString("artist", ""),
+                              prefs.getBoolean("playing", false));
+                  } catch (Exception ignored) {}
+              }
+
               private static RemoteViews buildViews(Context context, String title,
                       String artist, boolean playing) {
                   RemoteViews views = new RemoteViews(context.getPackageName(),
                           R.layout.velotone_widget);
+                  // Theme colours (V28), stored by the web layer.
+                  VeloToneWidgets.tintBackground(views, R.id.widget_root,
+                          VeloToneWidgets.surfaceColor(context));
+                  views.setTextColor(R.id.widget_title,
+                          VeloToneWidgets.textColor(context));
+                  views.setTextColor(R.id.widget_artist,
+                          VeloToneWidgets.dimColor(context));
                   views.setTextViewText(R.id.widget_title,
                           title != null && title.length() > 0 ? title : "VeloTone");
                   views.setTextViewText(R.id.widget_artist,
@@ -6939,6 +7013,85 @@ jobs:
               private static SharedPreferences prefs(Context context) {
                   return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
               }
+
+              // ---- theme colours (V28) -------------------------------
+              // The web layer hands over the app theme's colours on
+              // launch and on every theme change; they are stored
+              // here so every widget style (and the original v25
+              // widget) renders in the app's theme even with no JS
+              // alive. Defaults are the Midnight theme.
+
+              public static void saveTheme(Context context, JSONObject data) {
+                  if (context == null || data == null) return;
+                  try {
+                      SharedPreferences.Editor edit = prefs(context).edit();
+                      String[] keys = {"bg", "surface", "surfaceAlt",
+                              "text", "dim", "accent", "onAccent"};
+                      for (String key : keys) {
+                          String value = data.optString(key, "");
+                          if (value.length() > 0) {
+                              edit.putString("theme_" + key, value);
+                          }
+                      }
+                      edit.apply();
+                      lastKey = null;
+                      lastTrackKey = null;
+                      updateBigCover(context);
+                      updateMinimal(context);
+                      updateFavourites(context);
+                      updateLyrics(context);
+                      VeloToneWidget.refreshTheme(context);
+                  } catch (Exception ignored) {}
+              }
+
+              static int themeColor(Context context, String key,
+                      int fallback) {
+                  try {
+                      String value = prefs(context).getString(
+                              "theme_" + key, "");
+                      if (value != null && value.length() > 0) {
+                          return android.graphics.Color.parseColor(value);
+                      }
+                  } catch (Exception ignored) {}
+                  return fallback;
+              }
+
+              static int surfaceColor(Context context) {
+                  return themeColor(context, "surface", 0xFF0D1524);
+              }
+
+              static int textColor(Context context) {
+                  return themeColor(context, "text", 0xFFE6EEFC);
+              }
+
+              static int dimColor(Context context) {
+                  return themeColor(context, "dim", 0xFF8494AD);
+              }
+
+              static int accentColor(Context context) {
+                  return themeColor(context, "accent", 0xFF22D3EE);
+              }
+
+              /** Tints a view's background drawable to a theme
+               *  colour (rounded corners kept). Android 12+;
+               *  older phones keep the layout colour for the
+               *  background while text colours still follow. */
+              static void tintBackground(RemoteViews views, int viewId,
+                      int color) {
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      try {
+                          views.setColorStateList(viewId,
+                                  "setBackgroundTintList",
+                                  android.content.res.ColorStateList
+                                          .valueOf(color));
+                      } catch (Exception ignored) {}
+                  }
+              }
+
+              private static void applyTheme(Context context,
+                      RemoteViews views, int rootId) {
+                  tintBackground(views, rootId, surfaceColor(context));
+              }
           
               // ---- engine state push -------------------------------------
           
@@ -7161,6 +7314,8 @@ jobs:
                   }
                   views.setImageViewResource(playPauseId,
                           playing ? R.drawable.vt_ic_pause_dark : R.drawable.vt_ic_play_dark);
+                  // Play circle follows the theme accent (V28).
+                  tintBackground(views, playPauseId, accentColor(context));
                   views.setOnClickPendingIntent(playPauseId, actionIntent(context,
                           PlaybackEngine.ACTION_TOGGLE_PLAY_PAUSE, base + 1));
                   if (nextId != 0) {
@@ -7210,6 +7365,18 @@ jobs:
                   boolean playing = p.getBoolean("playing", false);
                   double position = positionNow(p);
                   double duration = p.getFloat("durationSec", 0);
+                  applyTheme(context, views, R.id.big_root);
+                  views.setTextColor(R.id.big_title, textColor(context));
+                  views.setTextColor(R.id.big_artist, dimColor(context));
+                  views.setTextColor(R.id.big_time, dimColor(context));
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      try {
+                          views.setColorStateList(R.id.big_progress,
+                                  "setProgressTintList",
+                                  android.content.res.ColorStateList
+                                          .valueOf(accentColor(context)));
+                      } catch (Exception ignored) {}
+                  }
                   views.setTextViewText(R.id.big_title, title(p));
                   String artist = p.getString("artist", "");
                   views.setTextViewText(R.id.big_artist, hasSong(p)
@@ -7247,6 +7414,9 @@ jobs:
                   SharedPreferences p = prefs(context);
                   RemoteViews views = new RemoteViews(context.getPackageName(),
                           R.layout.velotone_widget_minimal);
+                  applyTheme(context, views, R.id.min_root);
+                  views.setTextColor(R.id.min_title, textColor(context));
+                  views.setTextColor(R.id.min_artist, dimColor(context));
                   views.setTextViewText(R.id.min_title, title(p));
                   String artist = p.getString("artist", "");
                   views.setTextViewText(R.id.min_artist, hasSong(p)
@@ -7277,6 +7447,9 @@ jobs:
                           R.id.fav_artist_3, R.id.fav_artist_4, R.id.fav_artist_5};
                   int[] marks = {R.id.fav_mark_0, R.id.fav_mark_1, R.id.fav_mark_2,
                           R.id.fav_mark_3, R.id.fav_mark_4, R.id.fav_mark_5};
+                  applyTheme(context, views, R.id.fav_root);
+                  views.setTextColor(R.id.fav_header_text, accentColor(context));
+                  views.setTextColor(R.id.fav_empty, dimColor(context));
                   JSONArray favourites = favourites(context);
                   String currentId = p.getString("trackId", "");
                   boolean playing = p.getBoolean("playing", false);
@@ -7296,7 +7469,9 @@ jobs:
                       boolean current = id.length() > 0 && id.equals(currentId);
                       views.setImageViewResource(marks[i], current && playing
                               ? R.drawable.vt_ic_pause_cyan : R.drawable.vt_ic_play_cyan);
-                      views.setTextColor(titles[i], current ? 0xFF22D3EE : 0xFFE6EEFC);
+                      views.setTextColor(titles[i], current
+                              ? accentColor(context) : textColor(context));
+                      views.setTextColor(artists[i], dimColor(context));
                       if (current) {
                           // The song already loaded: a plain real-state
                           // toggle, never a restart from zero.
@@ -7355,6 +7530,11 @@ jobs:
                           next = lineText(lines, index + 1);
                       }
                   }
+                  applyTheme(context, views, R.id.lyr_root);
+                  views.setTextColor(R.id.lyr_header_text, accentColor(context));
+                  views.setTextColor(R.id.lyr_previous, dimColor(context));
+                  views.setTextColor(R.id.lyr_current, textColor(context));
+                  views.setTextColor(R.id.lyr_next, dimColor(context));
                   views.setTextViewText(R.id.lyr_previous, previous);
                   views.setTextViewText(R.id.lyr_current, current);
                   views.setTextViewText(R.id.lyr_next, next);
@@ -7409,6 +7589,7 @@ jobs:
           '''
           FILES["android/app/src/main/res/layout/velotone_widget_favourites.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
           <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/fav_root"
               android:layout_width="match_parent" android:layout_height="match_parent"
               android:orientation="vertical" android:padding="14dp" android:background="@drawable/vt_widget_bg">
               <LinearLayout android:id="@+id/fav_header" android:layout_width="match_parent" android:layout_height="wrap_content"
@@ -7416,6 +7597,7 @@ jobs:
                   <ImageView android:layout_width="20dp" android:layout_height="20dp" android:contentDescription=""
                       android:src="@drawable/vt_ic_heart" />
                   <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:id="@+id/fav_header_text"
                       android:layout_marginStart="8dp" android:text="Favourites"
                       android:textColor="#F472B6" android:textSize="16sp" android:textStyle="bold" />
               </LinearLayout>
@@ -7528,6 +7710,7 @@ jobs:
           '''
           FILES["android/app/src/main/res/layout/velotone_widget_lyrics.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
           <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/lyr_root"
               android:layout_width="match_parent" android:layout_height="match_parent"
               android:orientation="vertical" android:padding="14dp" android:background="@drawable/vt_widget_bg">
               <LinearLayout android:id="@+id/lyr_header" android:layout_width="match_parent" android:layout_height="wrap_content"
@@ -7535,6 +7718,7 @@ jobs:
                   <ImageView android:layout_width="20dp" android:layout_height="20dp" android:contentDescription=""
                       android:src="@drawable/vt_ic_note" />
                   <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:id="@+id/lyr_header_text"
                       android:layout_marginStart="8dp" android:text="Lyrics"
                       android:textColor="#A78BFA" android:textSize="16sp" android:textStyle="bold" />
               </LinearLayout>
