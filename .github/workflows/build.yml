@@ -6068,7 +6068,7 @@ jobs:
               sys.exit(1)
           PYEOF
 
-      - name: Remove lyrics AI, stamp public V28 (versionCode 30), resume repaint
+      - name: Remove lyrics AI, stamp public V28 try build (versionCode 31), resume repaint
         # V23 FINAL lyrics round (owner order 2026-12-13): AI
         # alignment is removed ENTIRELY — no model download, no
         # "Use AI" option, no ONNX code path. Lyrics use server /
@@ -6079,8 +6079,10 @@ jobs:
         # rounds, strips its MainActivity registration, removes
         # the ONNX Runtime (and old Vosk) dependency so the APK
         # shrinks, stamps the public V28 version (versionName
-        # "28", versionCode 30 — above the internal 29 build so
-        # it installs over it keeping data), keeps both ARM
+        # "28", versionCode 31 — try build 2027-01-02, above
+        # the final V28 code 30 so it installs over it keeping
+        # data; the final V28 backup stays untouched), keeps
+        # both ARM
         # ABIs, and installs the MainActivity resume repaint
         # (public V28 blank-screen fix, below). Idempotent; runs
         # on every build.
@@ -6179,15 +6181,15 @@ jobs:
                   gradle = re.sub(r"[^\n]*" + dep + r"[^\n]*\n", "", gradle)
                   changed = True
                   print(dep + " removed from app/build.gradle (AI removed in v23)")
-          # Public V28 version stamp: displayed versionName "28"
-          # with internal versionCode 30, so this APK installs
-          # over the internal 29 build keeping data while the
-          # public number stays 28.
-          gradle, _n = re.subn(r"versionCode\s+\d+", "versionCode 30", gradle, count=1)
+          # Public V28 try-build version stamp: displayed
+          # versionName "28" with internal versionCode 31, so
+          # this APK installs over the final V28 (code 30)
+          # keeping data while the public number stays 28.
+          gradle, _n = re.subn(r"versionCode\s+\d+", "versionCode 31", gradle, count=1)
           gradle, _n2 = re.subn(r'versionName\s+"[^"]*"', 'versionName "28"', gradle, count=1)
           if _n or _n2:
               changed = True
-              print("versionCode set to 30, versionName set to 28")
+              print("versionCode set to 31, versionName set to 28")
           if "abiFilters" not in gradle:
               anchor = "defaultConfig {"
               if anchor not in gradle:
